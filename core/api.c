@@ -1,0 +1,722 @@
+/* Request router (port of the phase-1 part of server/ytrevive/app.py) */
+#include <string.h>
+#include "gdata.h"
+
+ytc_config ytc_cfg = {"", "US", 1, 1, 1, 4};
+
+/* ------------------------------------------------------------------ url helpers */
+typedef struct { char path[512]; char query[1024]; } req_url;
+
+static int hexv(char c) {
+	if (c >= '0' && c <= '9') return c - '0';
+	if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+	return -1;
+}
+static void url_decode(char *s, int plus) {
+	char *o = s;
+	for (; *s; s++) {
+		if (*s == '%' && hexv(s[1]) >= 0 && hexv(s[2]) >= 0) { *o++ = (char)(hexv(s[1]) * 16 + hexv(s[2])); s += 2; }
+		else if (plus && *s == '+') *o++ = ' ';
+		else *o++ = *s;
+	}
+	*o = 0;
+}
+
+static void parse_url(const char *url, req_url *u) {
+	const char *p = url;
+	if (!strncmp(p, "http://", 7)) p += 7;
+	else if (!strncmp(p, "https://", 8)) p += 8;
+	while (*p && *p != '/') p++;
+	const char *q = strchr(p, '?');
+	int pl = q ? (int)(q - p) : (int)strlen(p);
+	if (pl >= (int)sizeof(u->path)) pl = sizeof(u->path) - 1;
+	memcpy(u->path, p, pl);
+	u->path[pl] = 0;
+	url_decode(u->path, 0);
+	u->query[0] = 0;
+	if (q) { strncpy(u->query, q + 1, sizeof(u->query) - 1); u->query[sizeof(u->query) - 1] = 0; }
+}
+
+/* value of query parameter (decoded) into out; returns 1 if present */
+static int qget(const char *query, const char *key, char *out, int max) {
+	int kl = (int)strlen(key);
+	const char *p = query;
+	while (p && *p) {
+		const char *amp = strchr(p, '&');
+		int sl = amp ? (int)(amp - p) : (int)strlen(p);
+		if (sl > kl && p[kl] == '=' && !strncmp(p, key, kl)) {
+			int vl = sl - kl - 1;
+			if (vl >= max) vl = max - 1;
+			memcpy(out, p + kl + 1, vl);
+			out[vl] = 0;
+			url_decode(out, 1);
+			return 1;
+		}
+		p = amp ? amp + 1 : 0;
+	}
+	out[0] = 0;
+	return 0;
+}
+
+/* query without start-index / max-results, kept raw */
+static void query_wo_paging(const char *query, buf *out) {
+	const char *p = query;
+	while (p && *p) {
+		const char *amp = strchr(p, '&');
+		int sl = amp ? (int)(amp - p) : (int)strlen(p);
+		if (strncmp(p, "start-index=", 12) && strncmp(p, "max-results=", 12) && sl) {
+			if (out->len) buf_putc(out, '&');
+			buf_put(out, p, sl);
+		}
+		p = amp ? amp + 1 : 0;
+	}
+	if (!out->p) buf_puts(out, "");
+}
+
+static void paging(const char *query, int *start, int *per) {
+	char v[16];
+	*start = qget(query, "start-index", v, sizeof(v)) ? (int)ytc_atoll(v) : 1;
+	*per = qget(query, "max-results", v, sizeof(v)) ? (int)ytc_atoll(v) : 25;
+	if (*start < 1) *start = 1;
+	if (*per < 1) *per = 1;
+	if (*per > 50) *per = 50;
+}
+
+/* ------------------------------------------------------------------ responses */
+static void resp_xml(ytc_response *r, int status, buf *b) {
+	r->handled = 1;
+	r->status = status;
+	r->content_type = "application/atom+xml; charset=UTF-8";
+	r->body_len = b->len;
+	r->body = buf_take(b);
+}
+static void resp_error(ytc_response *r, int status, const char *code, const char *reason) {
+	buf b; buf_init(&b);
+	gd_error(&b, code, reason);
+	resp_xml(r, status, &b);
+	r->content_type = "application/vnd.google.gdata.error+xml";
+}
+void ytc_response_free(ytc_response *r) { ytc_free(r->body); r->body = 0; }
+
+/* ------------------------------------------------------------------ pagers */
+enum { PG_SEARCH, PG_RELATED, PG_UPLOADS, PG_PLAYLIST, PG_STATIC };
+typedef struct {
+	char key[300];
+	int kind, started, done;
+	char arg1[256], arg2[64];
+	char *token;
+	vlist items;
+	long long ts;
+} pager;
+
+#define PAGERS 12
+static pager *g_pagers[PAGERS];
+
+static pager *pager_get(const char *key, int kind, const char *a1, const char *a2) {
+	pager *oldest = 0;
+	int oi = 0;
+	for (int i = 0; i < PAGERS; i++) {
+		pager *p = g_pagers[i];
+		if (p && !strcmp(p->key, key) && ytc_now() - p->ts < 20 * 60) { p->ts = ytc_now(); return p; }
+		if (!p) { oi = i; oldest = 0; break; }
+		if (!oldest || p->ts < oldest->ts) { oldest = p; oi = i; }
+	}
+	if (g_pagers[oi]) { vlist_free(&g_pagers[oi]->items); ytc_free(g_pagers[oi]->token); ytc_free(g_pagers[oi]); }
+	pager *p = (pager *)ytc_malloc(sizeof(pager));
+	memset(p, 0, sizeof(*p));
+	strncpy(p->key, key, sizeof(p->key) - 1);
+	p->kind = kind;
+	if (a1) strncpy(p->arg1, a1, sizeof(p->arg1) - 1);
+	if (a2) strncpy(p->arg2, a2, sizeof(p->arg2) - 1);
+	vlist_init(&p->items);
+	p->ts = ytc_now();
+	g_pagers[oi] = p;
+	return p;
+}
+
+static void add_items(pager *p, cJSON *r, const char *fill_author, const char *fill_cid) {
+	vlist tmp;
+	vlist_init(&tmp);
+	extract_videos(r, &tmp);
+	int added = 0;
+	for (int i = 0; i < tmp.n; i++) {
+		ytc_video *v = &tmp.v[i];
+		if (!strcmp(v->id, p->arg1) && p->kind == PG_RELATED) continue;
+		if (vlist_has(&p->items, v->id)) continue;
+		if (fill_author && (!v->author || !*v->author)) { ytc_free(v->author); v->author = ytc_strdup(fill_author); }
+		if (fill_cid && !v->channel_id[0]) strcpy(v->channel_id, fill_cid);
+		vlist_push(&p->items, v);
+		added++;
+	}
+	vlist_free(&tmp);
+	ytc_free(p->token);
+	p->token = continuation_token(r);
+	if (!p->token || !added) p->done = 1;
+}
+
+static void pager_ensure(pager *p, int n) {
+	int guard = 0;
+	while (p->items.n < n && !p->done && guard++ < 8) {
+		cJSON *r = 0;
+		if (!p->started) {
+			p->started = 1;
+			switch (p->kind) {
+			case PG_SEARCH: r = it_search(p->arg1, p->arg2[0] ? p->arg2 : 0, 0); break;
+			case PG_RELATED: r = it_next(p->arg1); break;
+			case PG_UPLOADS: r = it_browse(p->arg1, "EgZ2aWRlb3PyBgQKAjoA", 0); break;
+			case PG_PLAYLIST: { char id[200] = "VL"; strncat(id, p->arg1, sizeof(id) - 3); r = it_browse(id, 0, 0); break; }
+			default: p->done = 1; return;
+			}
+			if (!r) { p->done = 1; return; }
+			if (p->kind == PG_RELATED) {
+				const cJSON *sec = jfind(r, "secondaryResults");
+				add_items(p, (cJSON *)(sec ? sec : r), 0, 0);
+			} else if (p->kind == PG_UPLOADS) {
+				const char *name = jstr(J(J(r, "metadata"), "channelMetadataRenderer"), "title");
+				if (name) strncpy(p->arg2, name, sizeof(p->arg2) - 1);
+				add_items(p, r, p->arg2, p->arg1);
+			} else add_items(p, r, 0, 0);
+		} else if (p->token) {
+			const char *ep = p->kind == PG_SEARCH ? "search" : p->kind == PG_RELATED ? "next" : "browse";
+			r = it_continue(ep, p->token);
+			if (!r) { p->done = 1; return; }
+			add_items(p, r, p->kind == PG_UPLOADS ? p->arg2 : 0, p->kind == PG_UPLOADS ? p->arg1 : 0);
+		} else p->done = 1;
+		cJSON_Delete(r);
+	}
+}
+
+static void render_page(ytc_response *resp, const req_url *u, pager *p, const char *title, const char *feed_id,
+                        long long unknown_total) {
+	int start, per;
+	paging(u->query, &start, &per);
+	pager_ensure(p, start - 1 + per + 1);
+	vlist page;
+	vlist_init(&page);
+	for (int i = start - 1; i < p->items.n && i < start - 1 + per; i++) vlist_push(&page, &p->items.v[i]);
+	enrich(&page);
+	/* write enriched data back so later pages/requests don't redo it */
+	for (int i = 0; i < page.n; i++) {
+		ytc_video *dst = &p->items.v[start - 1 + i];
+		video_free(dst);
+		video_copy(dst, &page.v[i]);
+	}
+	int more = p->items.n > start - 1 + per || !p->done;
+	long long total = p->done ? p->items.n : (unknown_total ? unknown_total : p->items.n + per);
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	gd_feed_begin(&b, title, feed_id, "video", u->path, q.p, start, per, total, more && page.n);
+	for (int i = 0; i < page.n; i++) gd_video_entry(&b, &page.v[i], 0, 0, 0);
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	buf_free(&q);
+	vlist_free(&page);
+}
+
+/* ------------------------------------------------------------------ search params */
+static void sp_param(int sort, int upload_date, char out[32]) {
+	unsigned char msg[16];
+	int n = 0;
+	if (sort) { msg[n++] = 0x08; msg[n++] = (unsigned char)sort; }
+	unsigned char filt[8];
+	int fn = 0;
+	if (upload_date) { filt[fn++] = 0x08; filt[fn++] = (unsigned char)upload_date; }
+	filt[fn++] = 0x10; filt[fn++] = 0x01; /* type = video */
+	msg[n++] = 0x12; msg[n++] = (unsigned char)fn;
+	memcpy(msg + n, filt, fn); n += fn;
+	static const char *b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+	int o = 0;
+	for (int i = 0; i < n; i += 3) {
+		unsigned v = msg[i] << 16 | (i + 1 < n ? msg[i + 1] << 8 : 0) | (i + 2 < n ? msg[i + 2] : 0);
+		out[o++] = b64[v >> 18 & 63]; out[o++] = b64[v >> 12 & 63];
+		out[o++] = i + 1 < n ? b64[v >> 6 & 63] : '=';
+		out[o++] = i + 2 < n ? b64[v & 63] : '=';
+	}
+	out[o] = 0;
+}
+
+static void search_feed(ytc_response *resp, const req_url *u, const char *q, int sort, int upload, const char *title) {
+	char sp[32], key[300];
+	sp_param(sort, upload, sp);
+	buf k; buf_init(&k);
+	buf_puts(&k, "search:"); buf_puts(&k, q); buf_putc(&k, ':'); buf_puts(&k, sp);
+	strncpy(key, k.p, sizeof(key) - 1); key[sizeof(key) - 1] = 0;
+	buf_free(&k);
+	pager *p = pager_get(key, PG_SEARCH, q, sp);
+	render_page(resp, u, p, title, "tag:youtube.com,2008:videos", 1000000);
+}
+
+/* ------------------------------------------------------------------ standard feeds */
+static const struct { const char *term, *label; } CATEGORIES[] = {
+	{"Film", "Film & Animation"}, {"Autos", "Autos & Vehicles"}, {"Music", "Music"}, {"Animals", "Pets & Animals"},
+	{"Sports", "Sports"}, {"Travel", "Travel & Events"}, {"Games", "Gaming"}, {"People", "People & Blogs"},
+	{"Comedy", "Comedy"}, {"Entertainment", "Entertainment"}, {"News", "News & Politics"}, {"Howto", "Howto & Style"},
+	{"Education", "Education"}, {"Tech", "Science & Technology"},
+};
+#define NCAT (int)(sizeof(CATEGORIES) / sizeof(CATEGORIES[0]))
+
+static pager *destination(const char *name, const char *cid) {
+	char key[64] = "dest:";
+	strcat(key, name);
+	pager *p = pager_get(key, PG_STATIC, cid, 0);
+	if (!p->started) {
+		p->started = p->done = 1;
+		cJSON *r = it_browse(cid, 0, 0);
+		if (r) { vlist tmp; vlist_init(&tmp); extract_videos(r, &tmp); for (int i = 0; i < tmp.n; i++) vlist_push(&p->items, &tmp.v[i]); vlist_free(&tmp); }
+		cJSON_Delete(r);
+	}
+	return p;
+}
+
+static int cmp_views(const ytc_video *a, const ytc_video *b) { return a->views < b->views; }
+static int cmp_date(const ytc_video *a, const ytc_video *b) { return a->published < b->published; }
+static void sort_videos(vlist *l, int (*less)(const ytc_video *, const ytc_video *)) {
+	for (int i = 1; i < l->n; i++) { /* insertion sort, lists are ~300 items */
+		ytc_video t = l->v[i];
+		int j = i - 1;
+		while (j >= 0 && less(&l->v[j], &t)) { l->v[j + 1] = l->v[j]; j--; }
+		l->v[j + 1] = t;
+	}
+}
+
+static void standard_feed(ytc_response *resp, const req_url *u, const char *feed) {
+	for (int i = 0; i < NCAT; i++) {
+		const char *us = strrchr(feed, '_');
+		if (us && !strcmp(us + 1, CATEGORIES[i].term)) {
+			char q[40];
+			strncpy(q, CATEGORIES[i].label, sizeof(q) - 1); q[sizeof(q) - 1] = 0;
+			char *amp = strstr(q, " &");
+			if (amp) *amp = 0;
+			search_feed(resp, u, q, 3, 3, CATEGORIES[i].label);
+			return;
+		}
+	}
+	char when[16];
+	qget(u->query, "time", when, sizeof(when));
+	char key[96] = "std:";
+	strncat(key, feed, 40); strcat(key, ":"); strncat(key, when, 15);
+	pager *p = pager_get(key, PG_STATIC, 0, 0);
+	if (!p->started) {
+		p->started = p->done = 1;
+		static const char *const DEST[3][2] = {{"music", "UC-9-kyTW8ZkZNDHQJ6FgpwQ"}, {"news", "UCYfdidRxbB8Qhf0Nx7ioOYw"}, {"sports", "UCEgdi0XIXXZ-qJOFPf4JSKw"}};
+		vlist src[3];
+		for (int s = 0; s < 3; s++) { /* copy right away: a later pager_get may evict this pager */
+			vlist_init(&src[s]);
+			pager *d = destination(DEST[s][0], DEST[s][1]);
+			for (int i = 0; i < d->items.n; i++) vlist_push(&src[s], &d->items.v[i]);
+		}
+		p = pager_get(key, PG_STATIC, 0, 0); /* re-fetch: may have been evicted meanwhile */
+		p->started = p->done = 1;
+		vlist all;
+		vlist_init(&all);
+		int maxn = 0;
+		for (int s = 0; s < 3; s++) if (src[s].n > maxn) maxn = src[s].n;
+		for (int i = 0; i < maxn; i++)
+			for (int s = 0; s < 3; s++)
+				if (i < src[s].n && !vlist_has(&all, src[s].v[i].id)) vlist_push(&all, &src[s].v[i]);
+		for (int s = 0; s < 3; s++) vlist_free(&src[s]);
+		if (!strcmp(feed, "most_viewed") || !strcmp(feed, "top_rated") || !strcmp(feed, "top_favorites")) sort_videos(&all, cmp_views);
+		else if (!strcmp(feed, "most_recent")) sort_videos(&all, cmp_date);
+		int days = !strcmp(when, "today") ? 1 : !strcmp(when, "this_week") ? 7 : !strcmp(when, "this_month") ? 31 : 0;
+		int kept = 0;
+		if (days) for (int i = 0; i < all.n; i++) if (all.v[i].published >= ytc_now() - days * 86400LL) kept++;
+		for (int i = 0; i < all.n; i++)
+			if (!days || kept < 10 || all.v[i].published >= ytc_now() - days * 86400LL) vlist_push(&p->items, &all.v[i]);
+		vlist_free(&all);
+	}
+	const char *title = !strcmp(feed, "most_popular") ? "Most Popular" : !strcmp(feed, "top_rated") ? "Top Rated" :
+	                    !strcmp(feed, "most_viewed") ? "Most Viewed" : !strcmp(feed, "most_recent") ? "Most Recent" : "Featured";
+	buf fid; buf_init(&fid);
+	buf_puts(&fid, "tag:youtube.com,2008:standardfeed:"); buf_puts(&fid, feed);
+	render_page(resp, u, p, title, fid.p, 0);
+	buf_free(&fid);
+}
+
+/* ------------------------------------------------------------------ comments */
+typedef struct { gd_comment *c; int n, cap; char *token; int started, done; char vid[12]; long long ts; } clist;
+static clist g_comments[3];
+static int g_comments_next;
+
+static void clist_clear(clist *l) {
+	for (int i = 0; i < l->n; i++) { ytc_free(l->c[i].id); ytc_free(l->c[i].text); ytc_free(l->c[i].author); }
+	ytc_free(l->c); ytc_free(l->token);
+	memset(l, 0, sizeof(*l));
+}
+
+static void collect_comment(const cJSON *p, void *ctx) {
+	clist *l = (clist *)ctx;
+	const cJSON *pr = J(p, "properties");
+	if (cJSON_GetNumberValue(J(pr, "replyLevel")) > 0) return;
+	if (l->n == l->cap) {
+		int nc = l->cap ? l->cap * 2 : 32;
+		gd_comment *n = (gd_comment *)ytc_realloc(l->c, nc * sizeof(gd_comment));
+		if (!n) return;
+		l->c = n; l->cap = nc;
+	}
+	gd_comment *c = &l->c[l->n];
+	memset(c, 0, sizeof(*c));
+	c->id = ytc_strdup(jstr(pr, "commentId"));
+	if (!c->id) c->id = ytc_strdup("");
+	c->text = jtext(J(pr, "content"));
+	const cJSON *au = J(p, "author");
+	c->author = ytc_strdup(jstr(au, "displayName"));
+	const char *cid = jstr(au, "channelId");
+	if (cid && strlen(cid) == 24) strcpy(c->channel_id, cid);
+	c->published = parse_ago(jstr(pr, "publishedTime"));
+	const cJSON *tb = J(p, "toolbar");
+	c->likes = parse_count(jstr(tb, "likeCountNotliked"));
+	c->replies = parse_count(jstr(tb, "replyCount"));
+	l->n++;
+}
+
+typedef struct { const char *tok; } tokctx;
+static void find_comment_section(const cJSON *s, void *ctx) {
+	tokctx *t = (tokctx *)ctx;
+	const char *id = jstr(s, "sectionIdentifier");
+	if (t->tok || !id || strcmp(id, "comment-item-section")) return;
+	const cJSON *contents = J(s, "contents");
+	int n = cJSON_GetArraySize(contents);
+	const cJSON *last = cJSON_GetArrayItem(contents, n - 1);
+	t->tok = jstr(J(J(J(last, "continuationItemRenderer"), "continuationEndpoint"), "continuationCommand"), "token");
+}
+
+static void comments_ensure(clist *l, int n) {
+	int guard = 0;
+	while (l->n < n && !l->done && guard++ < 6) {
+		if (!l->started) {
+			l->started = 1;
+			cJSON *r = it_next(l->vid);
+			tokctx t = {0};
+			jfind_all(r, "itemSectionRenderer", find_comment_section, &t);
+			l->token = t.tok ? ytc_strdup(t.tok) : 0;
+			cJSON_Delete(r);
+			if (!l->token) { l->done = 1; return; }
+		}
+		if (!l->token) { l->done = 1; return; }
+		cJSON *r = it_continue("next", l->token);
+		int before = l->n;
+		jfind_all(r, "commentEntityPayload", collect_comment, l);
+		ytc_free(l->token);
+		l->token = continuation_token(r);
+		cJSON_Delete(r);
+		if (!l->token || l->n == before) l->done = 1;
+	}
+}
+
+static void comments_feed(ytc_response *resp, const req_url *u, const char *vid) {
+	int start, per;
+	paging(u->query, &start, &per);
+	clist *l = 0;
+	for (int i = 0; i < 3; i++) if (!strcmp(g_comments[i].vid, vid) && ytc_now() - g_comments[i].ts < 1200) l = &g_comments[i];
+	if (!l) {
+		l = &g_comments[g_comments_next++ % 3];
+		clist_clear(l);
+		strncpy(l->vid, vid, 11);
+		l->ts = ytc_now();
+	}
+	comments_ensure(l, start - 1 + per + 1);
+	int more = l->n > start - 1 + per || !l->done;
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	buf fid; buf_init(&fid);
+	buf_puts(&fid, "tag:youtube.com,2008:video:"); buf_puts(&fid, vid); buf_puts(&fid, ":comments");
+	int shown = 0;
+	for (int i = start - 1; i < l->n && i < start - 1 + per; i++) shown++;
+	gd_feed_begin(&b, "Comments", fid.p, "comment", u->path, q.p, start, per, l->done ? l->n : l->n + per, more && shown);
+	for (int i = start - 1; i < l->n && i < start - 1 + per; i++) gd_comment_entry(&b, &l->c[i], vid);
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	buf_free(&q); buf_free(&fid);
+}
+
+/* ------------------------------------------------------------------ channels */
+static void avatar_url(const char *src, buf *out) {
+	/* custom avatars: plain-HTTP JPEG from yt3.ggpht.com; auto-generated (/ytc/) ones are HTTPS-only */
+	if (!src || !*src) return;
+	const char *p = strstr(src, "yt3.");
+	if (!p) { buf_puts(out, src); return; }
+	p = strchr(p, '/');
+	if (!p) return;
+	const char *eq = strrchr(p, '=');
+	int pl = eq ? (int)(eq - p) : (int)strlen(p);
+	if (strstr(p, "/ytc/")) {
+		if (!ytc_cfg.server[0]) return;
+		buf_puts(out, ytc_cfg.server); buf_puts(out, "/yt3");
+	} else buf_puts(out, "http://yt3.ggpht.com");
+	buf_put(out, p, pl);
+	buf_puts(out, "=s176-c-k-c0x00ffffff-no-rj");
+}
+
+static void channel_info(const char *cid, gd_channel *c) {
+	memset(c, 0, sizeof(*c));
+	strcpy(c->channel_id, cid);
+	cJSON *r = it_browse(cid, 0, 0);
+	const cJSON *md = J(J(r, "metadata"), "channelMetadataRenderer");
+	c->name = ytc_strdup(jstr(md, "title"));
+	c->description = ytc_strdup(jstr(md, "description"));
+	const cJSON *th = J(J(md, "avatar"), "thumbnails");
+	const char *av = jstr(cJSON_GetArrayItem(th, cJSON_GetArraySize(th) - 1), "url");
+	buf a; buf_init(&a);
+	avatar_url(av, &a);
+	c->avatar = buf_take(&a);
+	/* "40 subscribers", "43 videos" in the page header */
+	const cJSON *stack[96];
+	int sp = 0;
+	const cJSON *hdr = J(r, "header");
+	if (hdr) stack[sp++] = hdr;
+	while (sp) {
+		const cJSON *o = stack[--sp];
+		for (const cJSON *x = o->child; x; x = x->next) {
+			if (x->string && !strcmp(x->string, "content") && cJSON_IsString(x)) {
+				if (!c->subscribers && strstr(x->valuestring, "subscriber")) c->subscribers = parse_count(x->valuestring);
+				else if (!c->videos && strstr(x->valuestring, " video")) c->videos = parse_count(x->valuestring);
+			}
+			if (x->child && sp < 96) stack[sp++] = x;
+		}
+	}
+	if (c->name) remember_name(c->name, cid);
+	cJSON_Delete(r);
+}
+static void channel_free(gd_channel *c) { ytc_free(c->name); ytc_free(c->description); ytc_free(c->avatar); }
+
+typedef struct { gd_playlist *p; int n, cap; } plist;
+static void collect_playlist(const cJSON *lk, void *ctx) {
+	plist *l = (plist *)ctx;
+	const char *ct = jstr(lk, "contentType");
+	if (!ct || strcmp(ct, "LOCKUP_CONTENT_TYPE_PLAYLIST")) return;
+	if (l->n == l->cap) {
+		int nc = l->cap ? l->cap * 2 : 16;
+		gd_playlist *n = (gd_playlist *)ytc_realloc(l->p, nc * sizeof(gd_playlist));
+		if (!n) return;
+		l->p = n; l->cap = nc;
+	}
+	gd_playlist *p = &l->p[l->n++];
+	memset(p, 0, sizeof(*p));
+	p->id = ytc_strdup(jstr(lk, "contentId"));
+	p->title = jtext(J(J(J(lk, "metadata"), "lockupMetadataViewModel"), "title"));
+	const cJSON *vid = jfind(lk, "videoId");
+	if (cJSON_IsString(vid) && strlen(vid->valuestring) == 11) strcpy(p->thumb_video, vid->valuestring);
+	const cJSON *stack[64];
+	int sp = 0;
+	const cJSON *img = J(lk, "contentImage");
+	if (img) stack[sp++] = img;
+	while (sp && !p->count) {
+		const cJSON *o = stack[--sp];
+		for (const cJSON *x = o->child; x; x = x->next) {
+			if (x->string && !strcmp(x->string, "text") && cJSON_IsString(x) && strstr(x->valuestring, "video")) p->count = parse_count(x->valuestring);
+			if (x->child && sp < 64) stack[sp++] = x;
+		}
+	}
+}
+
+static void playlists_feed(ytc_response *resp, const req_url *u, const char *cid) {
+	int start, per;
+	paging(u->query, &start, &per);
+	plist l = {0, 0, 0};
+	cJSON *r = it_browse(cid, "EglwbGF5bGlzdHPyBgQKAkIA", 0);
+	jfind_all(r, "lockupViewModel", collect_playlist, &l);
+	cJSON_Delete(r);
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	gd_feed_begin(&b, "Playlists", "tag:youtube.com,2008:playlists", "playlistLink", u->path, q.p, start, per, l.n, l.n > start - 1 + per);
+	for (int i = start - 1; i < l.n && i < start - 1 + per; i++) { strcpy(l.p[i].channel_id, cid); gd_playlist_entry(&b, &l.p[i]); }
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	for (int i = 0; i < l.n; i++) { ytc_free(l.p[i].id); ytc_free(l.p[i].title); }
+	ytc_free(l.p);
+	buf_free(&q);
+}
+
+static void empty_feed(ytc_response *resp, const req_url *u, const char *kind) {
+	int start, per;
+	paging(u->query, &start, &per);
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	gd_feed_begin(&b, "", "tag:youtube.com,2008:empty", kind, u->path, q.p, start, per, 0, 0);
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	buf_free(&q);
+}
+
+/* ------------------------------------------------------------------ misc endpoints */
+static void categories(ytc_response *resp) {
+	buf b; buf_init(&b);
+	buf_puts(&b, "<?xml version='1.0' encoding='UTF-8'?><app:categories xmlns:app='http://www.w3.org/2007/app' "
+	             "xmlns:atom='http://www.w3.org/2005/Atom' xmlns:yt='http://gdata.youtube.com/schemas/2007' fixed='yes' "
+	             "scheme='http://gdata.youtube.com/schemas/2007/categories.cat'>");
+	for (int i = 0; i < NCAT; i++) {
+		buf_puts(&b, "<atom:category term='"); buf_puts(&b, CATEGORIES[i].term); buf_puts(&b, "' label='"); buf_xml(&b, CATEGORIES[i].label);
+		buf_puts(&b, "' xml:lang='en-US'><yt:assignable/><yt:browsable regions='AR AU BR CA CZ DE ES FR GB HK HU IE IN IT JP KR MX NL NZ PL RO RU SE TW US'/></atom:category>");
+	}
+	buf_puts(&b, "</app:categories>");
+	resp_xml(resp, 200, &b);
+	resp->content_type = "application/atomcat+xml; charset=UTF-8";
+}
+
+static void batch(ytc_response *resp, const char *body) {
+	vlist l;
+	vlist_init(&l);
+	const char *p = body;
+	while (p && (p = strstr(p, "/feeds/api/videos/"))) {
+		p += 18;
+		if ((int)strlen(p) >= 11) {
+			ytc_video v;
+			memset(&v, 0, sizeof(v));
+			memcpy(v.id, p, 11);
+			if (!vlist_has(&l, v.id)) { v.title = ytc_strdup(""); v.author = ytc_strdup(""); vlist_push(&l, &v); }
+			video_free(&v);
+		}
+	}
+	enrich(&l);
+	buf b; buf_init(&b);
+	buf_puts(&b, "<?xml version='1.0' encoding='UTF-8'?><feed "); buf_puts(&b, GD_NS);
+	buf_puts(&b, "><id>tag:youtube.com,2008:batch</id><title>Batch results</title>");
+	for (int i = 0; i < l.n; i++) {
+		if (l.v[i].title && *l.v[i].title) gd_video_entry(&b, &l.v[i], 0, 0, 200);
+		else {
+			buf_puts(&b, "<entry><id>http://gdata.youtube.com/feeds/api/videos/"); buf_puts(&b, l.v[i].id);
+			buf_puts(&b, "</id><batch:status code='404' reason='Video not found'/><batch:operation type='query'/></entry>");
+		}
+	}
+	buf_puts(&b, "</feed>");
+	resp_xml(resp, 200, &b);
+	vlist_free(&l);
+}
+
+/* ------------------------------------------------------------------ dispatcher */
+static int seg(const char *path, int idx, char *out, int max) { /* idx-th path segment */
+	const char *p = path;
+	for (int i = 0; i <= idx; i++) {
+		while (*p == '/') p++;
+		if (!*p) { out[0] = 0; return 0; }
+		const char *e = strchr(p, '/');
+		int l = e ? (int)(e - p) : (int)strlen(p);
+		if (i == idx) {
+			if (l >= max) l = max - 1;
+			memcpy(out, p, l);
+			out[l] = 0;
+			return 1;
+		}
+		p += l;
+	}
+	return 0;
+}
+
+void ytc_init(void) {
+	cJSON_Hooks h = {ytc_malloc, ytc_free};
+	cJSON_InitHooks(&h);
+}
+
+/* dry = 1: only report whether the request would be handled (no network, no side effects) */
+static int dispatch(const char *method, const char *url, const char *body, ytc_response *resp, int dry) {
+	req_url u;
+	parse_url(url, &u);
+	int get = !strcmp(method, "GET");
+	char s[8][200];
+	for (int i = 0; i < 8; i++) seg(u.path, i, s[i], sizeof(s[i]));
+
+	if (!strcmp(u.path, "/youtube/accounts/registerDevice")) {
+		if (dry) return 1;
+		buf b; buf_init(&b);
+		buf_puts(&b, "DeviceId=59747265766976650\nDeviceKey=WVRSZXZpdmVEZXZpY2VLZXk=\n");
+		resp->handled = 1; resp->status = 200; resp->content_type = "text/plain";
+		resp->body_len = b.len; resp->body = buf_take(&b);
+		return 1;
+	}
+	if (!strcmp(u.path, "/accounts/ClientLogin")) {
+		if (dry) return 1;
+		buf b; buf_init(&b);
+		buf_puts(&b, "Error=BadAuthentication\nInfo=WebLoginRequired\n");
+		resp->handled = 1; resp->status = 403; resp->content_type = "text/plain";
+		resp->body_len = b.len; resp->body = buf_take(&b);
+		return 1;
+	}
+	if (get && !strcmp(u.path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
+	if (strcmp(s[0], "feeds") || strcmp(s[1], "api")) return 0;
+
+	if (get && !strcmp(s[2], "standardfeeds")) { if (!dry) standard_feed(resp, &u, s[4][0] ? s[4] : s[3]); return 1; }
+	if (!strcmp(s[2], "videos")) {
+		if (!s[3][0] && get) {
+			if (dry) return 1;
+			char q[256], v[32];
+			qget(u.query, "q", q, sizeof(q));
+			if (!q[0]) { standard_feed(resp, &u, "most_popular"); return 1; }
+			qget(u.query, "orderby", v, sizeof(v));
+			int sort = !strcmp(v, "published") ? 2 : !strcmp(v, "viewCount") ? 3 : !strcmp(v, "rating") ? 1 : 0;
+			qget(u.query, "time", v, sizeof(v));
+			int up = !strcmp(v, "today") ? 2 : !strcmp(v, "this_week") ? 3 : !strcmp(v, "this_month") ? 4 : 0;
+			buf t; buf_init(&t); buf_puts(&t, "Videos matching: "); buf_puts(&t, q);
+			search_feed(resp, &u, q, sort, up, t.p);
+			buf_free(&t);
+			return 1;
+		}
+		if (!strcmp(s[3], "batch") && !get) { if (!dry) batch(resp, body); return 1; }
+		if (strlen(s[3]) == 11 && get) {
+			if (!s[4][0]) {
+				if (dry) return 1;
+				ytc_video v;
+				meta_get(s[3], &v);
+				if (!v.title || !*v.title) { video_free(&v); resp_error(resp, 404, "ResourceNotFoundException", "Video not found"); return 1; }
+				buf b; buf_init(&b);
+				buf_puts(&b, "<?xml version='1.0' encoding='UTF-8'?>");
+				gd_video_entry(&b, &v, 1, 0, 0);
+				resp_xml(resp, 200, &b);
+				video_free(&v);
+				return 1;
+			}
+			if (!strcmp(s[4], "related")) {
+				if (dry) return 1;
+				char key[64] = "related:"; strcat(key, s[3]);
+				render_page(resp, &u, pager_get(key, PG_RELATED, s[3], 0), "Related videos", "tag:youtube.com,2008:related", 0);
+				return 1;
+			}
+			if (!strcmp(s[4], "comments")) { if (!dry) comments_feed(resp, &u, s[3]); return 1; }
+		}
+		return 0; /* ratings, complaints, posting comments -> forwarded */
+	}
+	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && get) {
+		if (dry) return 1;
+		char key[256] = "playlist:"; strncat(key, s[3], 200);
+		render_page(resp, &u, pager_get(key, PG_PLAYLIST, s[3], 0), "Playlist", "tag:youtube.com,2008:playlist", 0);
+		return 1;
+	}
+	if (!strcmp(s[2], "users") && s[3][0] && strcmp(s[3], "default") && get &&
+	    (!s[4][0] || !strcmp(s[4], "events") || !strcmp(s[4], "subscriptions") || !strcmp(s[4], "uploads") || !strcmp(s[4], "playlists")) &&
+	    !s[5][0]) {
+		if (dry) return 1;
+		char cid[25];
+		if (!strcmp(s[4], "events") || !strcmp(s[4], "subscriptions")) { empty_feed(resp, &u, "video"); return 1; }
+		if (!resolve_channel(s[3], cid)) { resp_error(resp, 404, "ResourceNotFoundException", "unknown user"); return 1; }
+		if (!s[4][0]) {
+			gd_channel c;
+			channel_info(cid, &c);
+			buf b; buf_init(&b);
+			gd_profile_entry(&b, &c);
+			resp_xml(resp, 200, &b);
+			channel_free(&c);
+			return 1;
+		}
+		if (!strcmp(s[4], "uploads")) {
+			char key[64] = "uploads:"; strcat(key, cid);
+			render_page(resp, &u, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
+			return 1;
+		}
+		playlists_feed(resp, &u, cid);
+		return 1;
+	}
+	/* everything else (signed-in feeds, POSTs) is not handled yet */
+	return 0;
+}
+
+int ytc_wants(const char *method, const char *url) { return dispatch(method, url, 0, 0, 1); }
+
+void ytc_handle(const char *method, const char *url, const char *auth, const char *body, int body_len, ytc_response *resp) {
+	(void)auth; (void)body_len;
+	memset(resp, 0, sizeof(*resp));
+	dispatch(method, url, body, resp, 0);
+}

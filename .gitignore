@@ -1,0 +1,17 @@
+# build outputs
+*.o
+*.elf
+*.velf
+*.suprx
+plugin/build/
+core/host/ytc_host
+core/host/wants_test
+# python
+__pycache__/
+*.pyc
+.venv/
+# local runtime files
+config.txt
+log.txt
+cookies.txt
+*.mp4

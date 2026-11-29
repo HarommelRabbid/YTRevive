@@ -1,0 +1,25 @@
+# Build without a full VitaSDK: arm-none-eabi-gcc + vita-toolchain host tools
+# make -f Makefile.standalone VITAHEADERS=/path/to/vita-headers TAIHEN=/path/to/taiHEN STUBS=/path/to/stubs VITATOOLS=/opt/vitasdk/bin
+CC = arm-none-eabi-gcc
+VITATOOLS ?= /opt/vitasdk/bin
+CFLAGS = -mcpu=cortex-a9 -mthumb -mfloat-abi=softfp -O2 -Wall -Wextra -Wno-unused-parameter \
+         -ffreestanding -fno-builtin -fno-stack-protector -fno-common \
+         -I$(VITAHEADERS)/include -I$(TAIHEN)
+CORE = ../core/buf.c ../core/yt.c ../core/gdata.c ../core/api.c ../core/cJSON.c
+SRCS = src/main.c src/vita_platform.c src/minilibc.c $(CORE)
+# the core is plain C99 and gets the libc headers (declarations only; minilibc.c implements them)
+CORE_CFLAGS = -Os
+LDFLAGS = -nostdlib -nostartfiles -Wl,-q -Wl,-T,vita.ld
+
+ytrevive.suprx: ytrevive.velf
+	$(VITATOOLS)/vita-make-fself -c $< $@
+
+ytrevive.velf: ytrevive.elf exports.yml
+	$(VITATOOLS)/vita-elf-create -e exports.yml $< $@
+
+ytrevive.elf: $(SRCS) src/*.h ../core/*.h vita.ld
+	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) -L$(STUBS) -ltaihen_stub -lSceLibKernel_stub -lSceIofilemgr_stub \
+	      -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceProcessmgr_stub -lgcc
+
+clean:
+	rm -f ytrevive.elf ytrevive.velf ytrevive.suprx

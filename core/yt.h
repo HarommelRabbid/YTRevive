@@ -1,0 +1,53 @@
+#ifndef YT_H
+#define YT_H
+#include "ytc.h"
+#include "cJSON.h"
+
+typedef struct {
+	char id[12];
+	char channel_id[25];
+	char *title, *author, *desc, *category;
+	int duration;
+	long long views, likes, dislikes, published;
+	int live, is_short, enriched;
+	char *favorite_id; /* not owned by caches */
+} ytc_video;
+
+typedef struct { ytc_video *v; int n, cap; } vlist;
+
+void video_free(ytc_video *v);
+void video_copy(ytc_video *dst, const ytc_video *src);
+void vlist_init(vlist *l);
+void vlist_free(vlist *l);
+void vlist_push(vlist *l, const ytc_video *v);          /* deep copy */
+int vlist_has(const vlist *l, const char *id);
+
+/* json helpers */
+cJSON *J(const cJSON *o, const char *key);
+char *jtext(const cJSON *o);                              /* simpleText / runs / content, malloc'd ("" if none) */
+const char *jstr(const cJSON *o, const char *key);       /* string item or NULL */
+void jfind_all(const cJSON *o, const char *key, void (*cb)(const cJSON *, void *), void *ctx);
+const cJSON *jfind(const cJSON *o, const char *key);     /* first match, depth-first */
+int first_channel_id(const cJSON *o, char out[25]);
+
+long long parse_count(const char *s);
+int parse_duration(const char *s);
+long long parse_ago(const char *s);
+long long parse_date_text(const char *s);
+
+/* InnerTube */
+enum { CLIENT_WEB, CLIENT_TV, CLIENT_VISIONOS };
+cJSON *it_call(int client, const char *endpoint, const char *body_inner, const char *token, int *http_status);
+cJSON *it_search(const char *q, const char *params, const char *gl);
+cJSON *it_browse(const char *id, const char *params, const char *gl);
+cJSON *it_continue(const char *endpoint, const char *token);
+cJSON *it_next(const char *video_id);
+
+void extract_videos(const cJSON *root, vlist *out);
+char *continuation_token(const cJSON *root);              /* malloc'd or NULL */
+void enrich(vlist *l);                                     /* fills metadata in place (parallel) */
+void meta_get(const char *id, ytc_video *out);             /* enriched copy for one id */
+
+void remember_name(const char *name, const char *cid);
+int resolve_channel(const char *user, char out[25]);
+#endif

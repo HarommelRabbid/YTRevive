@@ -1,0 +1,29 @@
+# YTRevive plugin config -> copy to ux0:data/ytrevive/config.txt
+# Address of your YTRevive server, as reachable from the Vita (no trailing slash).
+server=http://192.168.1.50:8787
+# 1 = the sign-in browser returns through your server (recommended), 0 = through vitayt.dl.playstation.net
+rewrite_callback=1
+# 1 = write every redirected URL to ux0:data/ytrevive/log.txt (for troubleshooting)
+log=0
+# 1 = keep the player's video download (pdl_cache.mp4) in ux0:data/ytrevive/ instead of the app's small
+#     cache partition, so videos of any size can play (recommended)
+redirect_cache=1
+# 1 = run a one-time self-test that checks whether this Vita can talk to YouTube directly
+#     (results in ux0:data/ytrevive/log.txt; turns logging on)
+selftest=0
+
+# --- 1.5: built-in bridge -------------------------------------------------------------------
+# 1 = feeds, search, related videos, comments and channel pages are answered by the plugin itself,
+#     straight from YouTube (no server involved). Video playback and sign-in still use the server.
+# 0 = send everything to the server, like 1.4
+core=1
+# Region for the home feeds and search (two letters, e.g. US, GB, DE, JP)
+region=US
+# Offer 720p (HD) streams
+hd=1
+# Likes/dislikes from Return YouTube Dislike
+ryd=1
+# Parallel requests while loading a page (1-8). Lower = less memory, slower pages.
+workers=4
+# Memory reserved for the built-in bridge, in MB (falls back to less if the app can't spare it)
+heap_mb=16

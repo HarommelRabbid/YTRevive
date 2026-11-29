@@ -1,0 +1,201 @@
+/* Virtual HTTP: requests the in-plugin core can answer never reach the network.
+ *
+ * At request creation (sceHttpCreateRequest[WithURL]) the original URL and
+ * method are checked with ytc_wants(). If the core handles it, the app gets a
+ * request id from a reserved range (VREQ_BASE + n) and every id-based SceHttp
+ * call on it is answered here; SendRequest runs the core on its router thread.
+ * Everything else goes to the real SceHttp (and to the bridge server) as before.
+ * Connections always stay real, so nothing changes for forwarded requests.
+ */
+#ifndef YTREVIVE_VHTTP_H
+#define YTREVIVE_VHTTP_H
+#include "vita_platform.h"
+
+#define VREQ_BASE  0x3F000000
+#define VREQ_SLOTS 16
+
+typedef struct {
+	volatile int used;
+	int method;
+	char *url, *auth, *body;
+	int body_len;
+	int sent, pos;
+	ytc_response resp;
+	char headers[256];
+} vreq;
+static vreq g_vreq[VREQ_SLOTS];
+static int g_core = 1;  /* config core=1 */
+
+static vreq *vreq_get(int id) {
+	unsigned int i = (unsigned int)id - VREQ_BASE;
+	return i < VREQ_SLOTS && g_vreq[i].used ? &g_vreq[i] : 0;
+}
+
+static const char *method_name(int m) {
+	static const char *const N[] = {"GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE", "CONNECT"};
+	return m >= 0 && m < 8 ? N[m] : "?";
+}
+
+/* connection id -> original origin, for sceHttpCreateRequest(conn, path) */
+#define CONN_MAP 32
+static struct { int id; char origin[96]; } g_conn_map[CONN_MAP];
+static volatile unsigned int g_conn_map_idx;
+
+static void conn_map_put(int id, const char *scheme, const char *host, unsigned short port, const char *url) {
+	if (id < 0) return;
+	unsigned int i = __atomic_fetch_add(&g_conn_map_idx, 1, __ATOMIC_RELAXED) % CONN_MAP;
+	int pos = 0;
+	char *o = g_conn_map[i].origin;
+	if (url) { /* scheme://host[:port] of the URL */
+		int slashes = 0;
+		for (const char *p = url; *p && pos < 95; p++) { if (*p == '/' && ++slashes == 3) break; o[pos++] = *p; }
+		o[pos] = 0;
+	} else {
+		append_raw(o, &pos, 96, scheme ? scheme : "http");
+		append_raw(o, &pos, 96, "://");
+		append_raw(o, &pos, 96, host);
+		if (port && port != 80 && port != 443) {
+			char pb[8];
+			sceClibSnprintf(pb, sizeof(pb), ":%u", port);
+			append_raw(o, &pos, 96, pb);
+		}
+	}
+	g_conn_map[i].id = id;
+}
+static const char *conn_map_get(int id) {
+	for (int i = 0; i < CONN_MAP; i++) if (g_conn_map[i].id == id && g_conn_map[i].origin[0]) return g_conn_map[i].origin;
+	return 0;
+}
+
+static int url_host_redirected(const char *url) {
+	const char *p = url;
+	if (s_starts(p, "http://")) p += 7;
+	else if (s_starts(p, "https://")) p += 8;
+	else return 0;
+	int n = 0;
+	while (p[n] && p[n] != '/' && p[n] != ':' && p[n] != '?') n++;
+	return host_is_redirected(p, n);
+}
+
+/* returns a virtual id, or 0 if the request is not for the core */
+static int vreq_create(int method, const char *url) {
+	if (!g_core || !url || !url_host_redirected(url)) return 0;
+	if (!ytc_wants(method_name(method), url)) return 0;
+	for (int i = 0; i < VREQ_SLOTS; i++) {
+		if (__sync_bool_compare_and_swap(&g_vreq[i].used, 0, 1)) {
+			vreq *v = &g_vreq[i];
+			v->method = method;
+			v->url = ytc_strdup(url);
+			v->auth = v->body = 0;
+			v->body_len = v->sent = v->pos = 0;
+			sceClibMemset(&v->resp, 0, sizeof(v->resp));
+			v->headers[0] = 0;
+			if (!v->url) { v->used = 0; return 0; }
+			return VREQ_BASE + i;
+		}
+	}
+	log_printf("[core] no free virtual request slot, forwarding %s", url);
+	return 0;
+}
+
+/* ------------------------------------------------------------------ hooks on id-based calls */
+static tai_hook_ref_t ref_v_hdr, ref_v_gzip, ref_v_tconn, ref_v_trecv, ref_v_tsend, ref_v_tres,
+	ref_v_len, ref_v_read, ref_v_allhdr, ref_v_abort, ref_v_delreq;
+static SceUID hk_v_hdr = -1, hk_v_gzip = -1, hk_v_tconn = -1, hk_v_trecv = -1, hk_v_tsend = -1, hk_v_tres = -1,
+	hk_v_len = -1, hk_v_read = -1, hk_v_allhdr = -1, hk_v_abort = -1, hk_v_delreq = -1;
+
+static int hook_v_AddRequestHeader(int id, const char *name, const char *value, unsigned int mode) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_hdr, id, name, value, mode);
+	if (name && value && s_ieq_n(name, "Authorization", 14)) { ytc_free(v->auth); v->auth = ytc_strdup(value); }
+	return 0;
+}
+static int hook_v_SetAcceptEncodingGZIPEnabled(int id, int en) {
+	return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_gzip, id, en);
+}
+static int hook_v_SetConnectTimeOut(int id, unsigned int us) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_tconn, id, us); }
+static int hook_v_SetRecvTimeOut(int id, unsigned int us) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_trecv, id, us); }
+static int hook_v_SetSendTimeOut(int id, unsigned int us) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_tsend, id, us); }
+static int hook_v_SetResolveTimeOut(int id, unsigned int us) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_tres, id, us); }
+
+static int vreq_send(vreq *v, const void *data, unsigned int size) {
+	if (v->sent) return 0;
+	if (data && size) {
+		v->body = ytc_malloc(size + 1);
+		if (v->body) { sceClibMemcpy(v->body, data, size); v->body[size] = 0; v->body_len = (int)size; }
+	}
+	unsigned int t0 = sceKernelGetProcessTimeLow();
+	vp_handle(method_name(v->method), v->url, v->auth, v->body, v->body_len, &v->resp);
+	if (!v->resp.handled) { /* should not happen: ytc_wants said yes */
+		v->resp.handled = 1;
+		v->resp.status = 503;
+		v->resp.content_type = "text/plain";
+	}
+	v->sent = 1;
+	sceClibSnprintf(v->headers, sizeof(v->headers),
+	                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nGData-Version: 2.1\r\nConnection: keep-alive\r\n\r\n",
+	                v->resp.status, v->resp.status < 300 ? "OK" : "Error", v->resp.content_type ? v->resp.content_type : "text/plain",
+	                v->resp.body_len);
+	log_printf("[core] %s %s -> %d, %d bytes, %u ms", method_name(v->method), v->url, v->resp.status, v->resp.body_len,
+	           (sceKernelGetProcessTimeLow() - t0) / 1000);
+	return 0;
+}
+
+static int hook_v_GetResponseContentLength(int id, unsigned long long *len) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_len, id, len);
+	if (len) *len = (unsigned long long)v->resp.body_len;
+	return 0;
+}
+static int hook_v_ReadData(int id, void *data, unsigned int size) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_read, id, data, size);
+	int left = v->resp.body_len - v->pos;
+	if (left <= 0 || v->method == 2) return 0;
+	int n = (int)size < left ? (int)size : left;
+	sceClibMemcpy(data, v->resp.body + v->pos, n);
+	v->pos += n;
+	return n;
+}
+static int hook_v_GetAllResponseHeaders(int id, char **header, unsigned int *size) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_allhdr, id, header, size);
+	if (header) *header = v->headers;
+	if (size) *size = s_len(v->headers);
+	return 0;
+}
+static int hook_v_AbortRequest(int id) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_abort, id); }
+static int hook_v_DeleteRequest(int id) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_delreq, id);
+	ytc_free(v->url); ytc_free(v->auth); ytc_free(v->body);
+	ytc_response_free(&v->resp);
+	v->url = v->auth = v->body = 0;
+	__sync_synchronize();
+	v->used = 0;
+	return 0;
+}
+
+static void install_vhttp_hooks(void) {
+	if (!g_core) return;
+	try_hook(&hk_v_hdr, &ref_v_hdr, 0x7B51B122, hook_v_AddRequestHeader, "sceHttpAddRequestHeader");
+	try_hook(&hk_v_gzip, &ref_v_gzip, 0x7295C704, hook_v_SetAcceptEncodingGZIPEnabled, "sceHttpSetAcceptEncodingGZIPEnabled");
+	try_hook(&hk_v_tconn, &ref_v_tconn, 0x237CA86E, hook_v_SetConnectTimeOut, "sceHttpSetConnectTimeOut");
+	try_hook(&hk_v_trecv, &ref_v_trecv, 0x94BF196E, hook_v_SetRecvTimeOut, "sceHttpSetRecvTimeOut");
+	try_hook(&hk_v_tsend, &ref_v_tsend, 0x8AE3F008, hook_v_SetSendTimeOut, "sceHttpSetSendTimeOut");
+	try_hook(&hk_v_tres, &ref_v_tres, 0x8455B5B3, hook_v_SetResolveTimeOut, "sceHttpSetResolveTimeOut");
+	try_hook(&hk_v_len, &ref_v_len, 0xF580D304, hook_v_GetResponseContentLength, "sceHttpGetResponseContentLength");
+	try_hook(&hk_v_read, &ref_v_read, 0x7EDE3979, hook_v_ReadData, "sceHttpReadData");
+	try_hook(&hk_v_allhdr, &ref_v_allhdr, 0x11F6C27F, hook_v_GetAllResponseHeaders, "sceHttpGetAllResponseHeaders");
+	try_hook(&hk_v_abort, &ref_v_abort, 0xEA61662F, hook_v_AbortRequest, "sceHttpAbortRequest");
+	try_hook(&hk_v_delreq, &ref_v_delreq, 0x3D3D29AD, hook_v_DeleteRequest, "sceHttpDeleteRequest");
+}
+
+#define RELEASE(h, r) if (h >= 0) { taiHookRelease(h, r); h = -1; }
+static void release_vhttp_hooks(void) {
+	RELEASE(hk_v_hdr, ref_v_hdr) RELEASE(hk_v_gzip, ref_v_gzip) RELEASE(hk_v_tconn, ref_v_tconn)
+	RELEASE(hk_v_trecv, ref_v_trecv) RELEASE(hk_v_tsend, ref_v_tsend) RELEASE(hk_v_tres, ref_v_tres)
+	RELEASE(hk_v_len, ref_v_len) RELEASE(hk_v_read, ref_v_read) RELEASE(hk_v_allhdr, ref_v_allhdr)
+	RELEASE(hk_v_abort, ref_v_abort) RELEASE(hk_v_delreq, ref_v_delreq)
+}
+#endif
