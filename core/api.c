@@ -1082,6 +1082,10 @@ static int account_cid(char out[25]) {
 		const cJSON *ai = jfind(r, "accountItem");
 		if (ai) first_channel_id(ai, out);
 		if (!out[0]) first_channel_id(r, out);
+		if (!out[0]) { /* the TV list has the channel id without "UC" as the offline cache key */
+			const char *ck = jstr(jfind(ai, "offlineCacheKeyToken"), "clientCacheKey");
+			if (ck && strlen(ck) == 22) { strcpy(out, "UC"); strcat(out, ck); }
+		}
 		static int dumped;
 		if (!out[0] && r && !cl && !dumped++) { /* what YouTube says about the account (once per run) */
 			char *js = cJSON_PrintUnformatted(ai ? ai : r);
@@ -1365,6 +1369,28 @@ static void create_playlist(ytc_response *resp, const char *body) {
 	{ buf m; buf_init(&m); buf_puts(&m, "[core] playlist/create: HTTP "); buf_putll(&m, st); buf_puts(&m, id ? " ok" : " no id"); ytc_log(m.p); buf_free(&m); }
 	if (st == 401) { cJSON_Delete(r); need_auth(resp); return; }
 	/* not 403: the app takes a 403 for "signed out" and asks to sign in again */
+	if (!id) { /* maybe it wants the first video: create it when the app adds one (see playlist_edit) */
+		cJSON_Delete(r);
+		buf pid; buf_init(&pid);
+		buf_puts(&pid, priv ? "YTRNEWP" : "YTRNEWU");
+		static const char hx[] = "0123456789abcdef";
+		for (const unsigned char *q = (const unsigned char *)title; *q && pid.len < 200; q++) { buf_putc(&pid, hx[*q >> 4]); buf_putc(&pid, hx[*q & 15]); }
+		ytc_log("[core] playlist/create refused: it will be created with its first video");
+		gd_playlist p;
+		memset(&p, 0, sizeof(p));
+		p.id = buf_take(&pid);
+		p.title = ytc_strdup(title);
+		account_cid(p.channel_id);
+		buf x; buf_init(&x);
+		gd_playlist_entry(&x, &p);
+		buf y; buf_init(&y);
+		buf_puts(&y, "<?xml version='1.0' encoding='UTF-8'?><entry "); buf_puts(&y, GD_NS); buf_putc(&y, '>');
+		buf_puts(&y, x.p + 7);
+		resp_xml(resp, 201, &y);
+		buf_free(&x);
+		ytc_free(p.id); ytc_free(p.title);
+		return;
+	}
 	/* YouTube answers "Precondition check failed" for the TV sign-in. Not 403 (the app
 	 * asks to sign in again) and not 400 (the app says the name is taken): a plain error */
 	if (!id) { cJSON_Delete(r); resp_error(resp, 500, "InternalServerError", "YouTube does not allow creating playlists with this sign-in"); return; }
@@ -1407,6 +1433,35 @@ static void playlist_edit(ytc_response *resp, const char *plid, const char *body
 	}
 	int vl = (int)strlen(vid);
 	if (vl > 11) memmove(vid, vid + vl - 11, 12);
+	if (!remove_entry && !strncmp(plid, "YTRNEW", 6) && strlen(plid) > 7) { /* a playlist created on the Vita: now with its first video */
+		char title[120];
+		int tn = 0;
+		for (const char *q = plid + 7; q[0] && q[1] && tn < (int)sizeof(title) - 1; q += 2) {
+			int h = (q[0] >= 'a' ? q[0] - 'a' + 10 : q[0] - '0') * 16 + (q[1] >= 'a' ? q[1] - 'a' + 10 : q[1] - '0');
+			title[tn++] = (char)h;
+		}
+		title[tn] = 0;
+		buf c; buf_init(&c);
+		buf_puts(&c, "\"title\":"); json_escape(&c, title);
+		buf_puts(&c, ",\"privacyStatus\":\""); buf_puts(&c, plid[6] == 'P' ? "PRIVATE" : "PUBLIC");
+		buf_puts(&c, "\",\"videoIds\":[\""); buf_puts(&c, vid); buf_puts(&c, "\"]");
+		int cst = 0;
+		cJSON *cr = it_call(CLIENT_TV, "playlist/create", c.p, g_tok, &cst);
+		buf_free(&c);
+		const char *nid = jstr(cr, "playlistId");
+		{ buf m; buf_init(&m); buf_puts(&m, "[core] playlist/create with its first video: HTTP "); buf_putll(&m, cst); buf_puts(&m, nid ? " ok" : " refused"); ytc_log(m.p); buf_free(&m); }
+		cJSON_Delete(cr);
+		if (!nid) { resp_error(resp, 500, "InternalServerError", "YouTube does not allow creating playlists with this sign-in"); return; }
+		drop_playlist_pagers();
+		ytc_video v;
+		meta_get(vid, &v);
+		buf x; buf_init(&x);
+		buf_puts(&x, "<?xml version='1.0' encoding='UTF-8'?>");
+		gd_video_entry(&x, &v, 1, 0, 0);
+		resp_xml(resp, 201, &x);
+		video_free(&v);
+		return;
+	}
 	buf b; buf_init(&b);
 	buf_puts(&b, "\"playlistId\":"); json_escape(&b, plid); buf_puts(&b, ",\"actions\":[{");
 	if (remove_entry) buf_puts(&b, "\"action\":\"ACTION_REMOVE_VIDEO_BY_VIDEO_ID\",\"removedVideoId\":\"");
