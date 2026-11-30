@@ -33,7 +33,8 @@ static int net_resolve(void) {
 	};
 	for (unsigned i = 0; i < sizeof(F) / sizeof(F[0]); i++) {
 		uintptr_t a = 0;
-		if (taiGetModuleExportFunc("SceNetPs", 0x6BF8B2A2, F[i].nid, &a) < 0 || !a) { log_printf("[signin] SceNet %08x not found", F[i].nid); N.socket = 0; return 0; }
+		if ((taiGetModuleExportFunc("SceNet", 0x6BF8B2A2, F[i].nid, &a) < 0 || !a) &&
+		    (taiGetModuleExportFunc("SceNetPs", 0x6BF8B2A2, F[i].nid, &a) < 0 || !a)) { log_printf("[signin] SceNet %08x not found", F[i].nid); N.socket = 0; return 0; }
 		*F[i].fn = (void *)a;
 	}
 	return 1;
