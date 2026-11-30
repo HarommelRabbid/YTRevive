@@ -271,32 +271,47 @@ static int parse_moof(mtrack *t, mfrag *f, const unsigned char *d, int n) {
 	return 0;
 }
 
-typedef struct { mtrack *t; mfrag *f; } moof_job;
+typedef struct { mtrack *t; mfrag *f; int err; } moof_job;
 
 static void fetch_moof(void *arg) {
 	moof_job *j = (moof_job *)arg;
 	char *d = 0;
 	int n = 0;
 	int want = j->f->size < MOOF_PROBE ? (int)j->f->size : MOOF_PROBE;
-	if (fetch_range(j->t, j->f->off, want, &d, &n) < 0 || n < 8) { ytc_free(d); return; }
-	unsigned msz = be32((unsigned char *)d);
-	if (msz > (unsigned)n && msz < 4u * 1024 * 1024) {
+	for (int attempt = 0; attempt < 2 && n < 8; attempt++) { ytc_free(d); d = 0; n = 0; if (fetch_range(j->t, j->f->off, want, &d, &n) < 0) n = 0; }
+	if (n < 8) { ytc_free(d); j->err = 1; return; }
+	/* the moof may come after other boxes (styp, emsg, prft...): find it, and fetch
+	 * again if it doesn't fit in the probe */
+	unsigned long long need = 0;
+	for (unsigned long long o = 0; o + 8 <= (unsigned long long)n;) {
+		unsigned long long sz = be32((unsigned char *)d + o);
+		int h = 8;
+		if (sz == 1 && o + 16 <= (unsigned long long)n) { sz = be64((unsigned char *)d + o + 8); h = 16; }
+		if (sz < (unsigned long long)h) break;
+		if (!memcmp(d + o + 4, "moof", 4)) { need = o + sz; break; }
+		o += sz;
+		if (o >= (unsigned long long)n) need = o + 4096; /* moof starts after the probe */
+	}
+	if (need > (unsigned long long)n && need < 8u * 1024 * 1024 && need <= j->f->size) {
 		ytc_free(d);
 		d = 0;
-		if (fetch_range(j->t, j->f->off, msz, &d, &n) < 0) { ytc_free(d); return; }
+		if (fetch_range(j->t, j->f->off, (long long)need, &d, &n) < 0) { ytc_free(d); j->err = 2; return; }
 	}
-	j->f->ok = parse_moof(j->t, j->f, (unsigned char *)d, n) == 0;
+	int pr = parse_moof(j->t, j->f, (unsigned char *)d, n);
+	j->f->ok = pr == 0;
+	if (pr) j->err = 10 - pr; /* 11..16: parse_moof's -1..-6 */
 	ytc_free(d);
 }
 
 /* ------------------------------------------------------------------ format selection */
-static int pick(const cJSON *af, int video, int hd, mtrack *t) {
+static int pick(const cJSON *af, int video, int hd, mtrack *t, int skip) {
 	static const int VIDEO_HD[] = {136, 135, 134, 133}, VIDEO_SD[] = {134, 133, 135, 136}, AUDIO[] = {140, 139};
 	const int *pref = video ? (hd ? VIDEO_HD : VIDEO_SD) : AUDIO;
 	int np = video ? 4 : 2;
 	for (int i = 0; i < np; i++)
 		for (const cJSON *f = af ? af->child : 0; f; f = f->next) {
 			if ((int)cJSON_GetNumberValue(J(f, "itag")) != pref[i] || !jstr(f, "url") || !J(f, "indexRange")) continue;
+			if (pref[i] == skip) continue;
 			const char *mt = jstr(f, "mimeType");
 			if (!mt || !strstr(mt, video ? "avc1" : "mp4a")) continue;
 			/* The app sets its decoder up for at most 1280x720: a vertical "720p" (720x1280)
@@ -512,16 +527,24 @@ static ytc_media *build(const char *id, int hd) {
 		cJSON_Delete(r);
 		return 0;
 	}
-	ytc_media *m = ytc_malloc(sizeof(ytc_media));
-	if (!m) { cJSON_Delete(r); return 0; }
-	memset(m, 0, sizeof(*m));
+	/* if a stream can't be read (a fragment header fails), the next quality is tried */
 	const cJSON *af = J(J(r, "streamingData"), "adaptiveFormats");
-	long long idx_end[2];
-	idx_end[0] = pick(af, 1, hd, &m->t[0]);
-	idx_end[1] = pick(af, 0, 0, &m->t[1]);
+	ytc_media *res = 0;
+	int skip = 0;
+	for (int attempt = 0; attempt < 2 && !res; attempt++) {
+		ytc_media *m = ytc_malloc(sizeof(ytc_media));
+		if (!m) break;
+		memset(m, 0, sizeof(*m));
+		long long idx_end[2];
+		idx_end[0] = pick(af, 1, hd, &m->t[0], skip);
+		idx_end[1] = pick(af, 0, 0, &m->t[1], 0);
+		if (idx_end[0] < 0 || idx_end[1] < 0) { mlog("no H.264/AAC streams for", id, -1); media_free(m); break; }
+		int vitag = m->t[0].itag;
+		res = build_streams(m, idx_end, id, t0); /* frees m on failure */
+		if (!res) { skip = vitag; mlog("retrying without itag", 0, vitag); }
+	}
 	cJSON_Delete(r);
-	if (idx_end[0] < 0 || idx_end[1] < 0) { mlog("no H.264/AAC streams for", id, -1); media_free(m); return 0; }
-	return build_streams(m, idx_end, id, t0);
+	return res;
 }
 
 /* m->t[0..1].url/itag/video are set; idx_end = last byte of each stream's sidx */
@@ -544,6 +567,15 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 	for (int ti = 0; ti < 2; ti++)
 		for (int i = 0; i < m->t[ti].nf; i++) { jobs[k].t = &m->t[ti]; jobs[k].f = &m->t[ti].f[i]; args[k] = &jobs[k]; k++; }
 	ytc_parallel(fetch_moof, args, total, ytc_cfg.net_conns > 0 ? ytc_cfg.net_conns : 3); /* the Vita's TLS budget */
+	for (int i = 0; i < total; i++)
+		if (!jobs[i].f->ok) {
+			buf lb; buf_init(&lb);
+			buf_puts(&lb, "fragment "); buf_putll(&lb, jobs[i].f - jobs[i].t->f); buf_puts(&lb, " of itag "); buf_putll(&lb, jobs[i].t->itag);
+			buf_puts(&lb, " at "); buf_putll(&lb, jobs[i].f->off); buf_puts(&lb, ": error");
+			mlog(lb.p, 0, jobs[i].err);
+			buf_free(&lb);
+			break;
+		}
 	ytc_free(jobs); ytc_free(args);
 	for (int ti = 0; ti < 2; ti++) {
 		mtrack *t = &m->t[ti];
