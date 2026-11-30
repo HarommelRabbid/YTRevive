@@ -19,7 +19,7 @@ typedef struct {
 	int method;
 	char *url, *auth, *body;
 	int body_len;
-	int sent;
+	int sent, counted;
 	long long pos;
 	ytc_response resp;
 	char range[64];
@@ -112,7 +112,7 @@ static int vreq_create(int method, const char *url) {
 			v->method = method;
 			v->url = ytc_strdup(url);
 			v->auth = v->body = 0;
-			v->body_len = v->sent = 0;
+			v->body_len = v->sent = v->counted = 0;
 			v->pos = 0;
 			v->range[0] = 0;
 			sceClibMemset(&v->resp, 0, sizeof(v->resp));
@@ -227,6 +227,12 @@ static int s_contains(const char *h, const char *n) {
 
 static unsigned int now_ms(void) { return sceKernelGetProcessTimeLow() / 1000; }
 
+/* progress of the open video download (for the player-read diagnostics in main.c) */
+extern volatile int g_media_streams;      /* open video GETs: one connection stays free for them (vita_platform.c) */
+static volatile long long g_dl_end = -1;  /* bytes of the file the app has received so far, -1 = none */
+static volatile long long g_dl_total;
+static volatile unsigned int g_dl_t0;
+
 static void video_gate(vreq *v) {
 	int is_video = s_contains(v->url, "/vp/");
 	if (is_video) {
@@ -256,6 +262,13 @@ static int vreq_send(vreq *v, const void *data, unsigned int size) {
 		v->resp.content_type = "text/plain";
 	}
 	v->sent = 1;
+	if (v->resp.media && v->method != 2) {
+		__sync_fetch_and_add(&g_media_streams, 1);
+		v->counted = 1;
+		g_dl_end = v->resp.media_start;
+		g_dl_total = v->resp.media_start + v->resp.media_len;
+		g_dl_t0 = now_ms();
+	}
 	long long clen = v->resp.media_len ? v->resp.media_len : v->resp.body_len;
 	sceClibSnprintf(v->headers, sizeof(v->headers),
 	                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lld\r\n%sGData-Version: 2.1\r\nConnection: keep-alive\r\n\r\n",
@@ -284,12 +297,20 @@ static int hook_v_ReadData(int id, void *data, unsigned int size) {
 		if (left <= 0) return 0;
 		int want = (long long)size < left ? (int)size : (int)left;
 		if (!v->pos) VLOG(v, "ReadData (first video read)");
+		unsigned int t0 = now_ms();
 		int n = vp_media_read(v->resp.media, v->resp.media_start + v->pos, (char *)data, want);
+		unsigned int dt = now_ms() - t0;
 		if (n <= 0) {
-			log_printf("[core] video read failed (%d) at %lld of %lld", n, v->pos, v->resp.media_len);
+			log_printf("[core] video read failed (%d) at %lld of %lld after %u ms", n, v->pos, v->resp.media_len, dt);
 			return (int)0x80431082; /* the player reports a network error */
 		}
+		long long before = v->pos;
 		v->pos += n;
+		g_dl_end = v->resp.media_start + v->pos;
+		if (g_log && dt >= 1000)
+			log_printf("[dl] slow read: %d bytes at %lld took %u ms", n, v->resp.media_start + before, dt);
+		if (g_log && (before >> 22) != (v->pos >> 22)) /* every 4 MB */
+			log_printf("[dl] %lld of %lld KB after %u ms", (v->resp.media_start + v->pos) >> 10, g_dl_total >> 10, now_ms() - g_dl_t0);
 		return n;
 	}
 	int left = v->resp.body_len - (int)v->pos;
@@ -311,13 +332,15 @@ static int hook_v_AbortRequest(int id) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_abort, id);
 	VLOG(v, "AbortRequest");
+	if (v->resp.media) log_printf("[core] video request aborted at %lld of %lld bytes, %u ms in", v->pos, v->resp.media_len, now_ms() - g_dl_t0);
 	return 0;
 }
 static int hook_v_DeleteRequest(int id) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_delreq, id);
 	VLOG(v, "DeleteRequest");
-	if (v->resp.media) log_printf("[core] video request closed after %lld of %lld bytes", v->pos, v->resp.media_len);
+	if (v->resp.media) log_printf("[core] video request closed after %lld of %lld bytes, %u ms in", v->pos, v->resp.media_len, now_ms() - g_dl_t0);
+	if (v->counted) { __sync_fetch_and_sub(&g_media_streams, 1); v->counted = 0; }
 	ytc_free(v->url); ytc_free(v->auth); ytc_free(v->body);
 	ytc_response_free(&v->resp);
 	v->url = v->auth = v->body = 0;

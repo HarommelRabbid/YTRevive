@@ -324,6 +324,11 @@ static int http_ready(void) {
 #define CONN_SLOTS 3
 #define IDLE_MS 3000
 static struct { char origin[96]; int conn; int busy; unsigned int last_ms; } g_cs[CONN_SLOTS];
+/* While the app downloads a video, the last free connection is kept for the media
+ * thread: feed requests and their metadata lookups queued in front of the video's
+ * reads and the player ran dry. */
+volatile int g_media_streams;
+static volatile SceUID g_media_tid = -1;
 
 static unsigned int ms_now(void) { return sceKernelGetProcessTimeLow() / 1000; }
 
@@ -352,9 +357,15 @@ static int conn_acquire(const char *url, int *conn, int fresh, int *reused) {
 	char origin[96];
 	origin_of(url, origin, sizeof(origin));
 	int slot = -1;
+	int media = sceKernelGetThreadId() == g_media_tid;
 	for (int waited = 0;; waited++) {
 		ytc_lock();
 		close_idle_locked(0);
+		if (!media && g_media_streams > 0) {
+			int busy = 0;
+			for (int i = 0; i < CONN_SLOTS; i++) busy += g_cs[i].busy;
+			if (busy >= CONN_SLOTS - 1) { ytc_unlock(); sceKernelDelayThread(20 * 1000); continue; }
+		}
 		if (!fresh)
 			for (int i = 0; i < CONN_SLOTS; i++)
 				if (!g_cs[i].busy && g_cs[i].conn > 0 && !strcmp(g_cs[i].origin, origin)) { slot = i; break; }
@@ -496,6 +507,7 @@ static SceKernelLwMutexWork g_media_mu __attribute__((aligned(8)));
 static struct { ytc_media *m; long long off; char *dst; int n, result; } g_mjob;
 
 static int media_main(SceSize argc, void *argp) {
+	g_media_tid = sceKernelGetThreadId();
 	for (;;) {
 		if (sceKernelWaitSema(g_mjob_sema, 1, NULL) < 0) break;
 		g_mjob.result = ytc_media_read(g_mjob.m, g_mjob.off, g_mjob.dst, g_mjob.n);

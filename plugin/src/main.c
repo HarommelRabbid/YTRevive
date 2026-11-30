@@ -336,9 +336,47 @@ static const char *redirect_path(const char *path) {
 	return out;
 }
 
+/* Diagnostics (log=1): where the player reads the cache file, compared with how far
+ * the download got (g_dl_end in vhttp.h) */
+#define NID_LIB_SCEIOFILEMGR 0xF2FF276E
+static tai_hook_ref_t ref_ioread, ref_iopread;
+static SceUID hk_ioread = -1, hk_iopread = -1;
+static volatile SceUID g_pdl_fd[16];
+static volatile int g_pdl_logs;
+static int pdl_fd(SceUID fd) {
+	for (int i = 0; i < 16; i++) if (g_pdl_fd[i] == fd && fd > 0) return 1;
+	return 0;
+}
+static void pdl_read_log(const char *how, SceUID fd, long long off, unsigned size, int r) {
+	long long end = g_dl_end;
+	int ahead = end >= 0 && off + size > end;
+	if (!ahead && r == (int)size) return;
+	if (g_pdl_logs >= 200) return;
+	g_pdl_logs++;
+	log_printf("[pdl] player %s %u at %lld -> %d (download at %lld of %lld, %u ms in)", how, size, off, r, end, g_dl_total,
+	           now_ms() - g_dl_t0);
+}
+static int hook_sceIoRead(SceUID fd, void *data, SceSize size) {
+	if (!g_log || !pdl_fd(fd)) return TAI_CONTINUE(int, ref_ioread, fd, data, size);
+	long long off = sceIoLseek(fd, 0, SCE_SEEK_CUR);
+	int r = TAI_CONTINUE(int, ref_ioread, fd, data, size);
+	pdl_read_log("read", fd, off, size, r);
+	return r;
+}
+static int hook_sceIoPread(SceUID fd, void *data, SceSize size, SceOff off) {
+	int r = TAI_CONTINUE(int, ref_iopread, fd, data, size, off);
+	if (g_log && pdl_fd(fd)) pdl_read_log("pread", fd, off, size, r);
+	return r;
+}
+
 static SceUID hook_sceIoOpen(const char *file, int flags, SceMode mode) {
 	const char *p = redirect_path(file);
 	SceUID r = TAI_CONTINUE(SceUID, ref_open, p, flags, mode);
+	if (p != file && r > 0 && flags == SCE_O_RDONLY && s_contains(p, "pdl_cache.mp4")) {
+		static int next;
+		g_pdl_fd[next++ & 15] = r; /* fds are not reused quickly; the 16 most recent opens */
+	}
+	if (p != file && g_pdl_logs >= 200) return r; /* keep the log readable */
 	if (p != file) log_printf("[cache] open %s -> %s flags=%x = %08x", file, p, flags, r);
 	else if (file && !s_starts(file, "app0:")) log_printf("[io] open %s flags=%x = %08x", file, flags, r);
 	return r;
@@ -395,6 +433,11 @@ static void install_cache_hooks(void) {
 	hk_getstat = taiHookFunctionImport(&ref_getstat, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoGetstat, hook_sceIoGetstat);
 	hk_rename = taiHookFunctionImport(&ref_rename, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoRename, hook_sceIoRename);
 	hk_chstat = taiHookFunctionImport(&ref_chstat, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoChstat, hook_sceIoChstat);
+	if (g_log) {
+		hk_ioread = taiHookFunctionImport(&ref_ioread, TAI_MAIN_MODULE, NID_LIB_SCEIOFILEMGR, 0xFDB32293, hook_sceIoRead);
+		hk_iopread = taiHookFunctionImport(&ref_iopread, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, 0x52315AD7, hook_sceIoPread);
+		log_printf("pdl read hooks: read=%08x pread=%08x", hk_ioread, hk_iopread);
+	}
 	log_printf("cache hooks: devinfo=%08x open=%08x remove=%08x getstat=%08x rename=%08x chstat=%08x",
 	           hk_devinfo, hk_open, hk_remove, hk_getstat, hk_rename, hk_chstat);
 }
@@ -406,6 +449,8 @@ static void release_cache_hooks(void) {
 	if (hk_getstat >= 0) taiHookRelease(hk_getstat, ref_getstat);
 	if (hk_rename >= 0) taiHookRelease(hk_rename, ref_rename);
 	if (hk_chstat >= 0) taiHookRelease(hk_chstat, ref_chstat);
+	if (hk_ioread >= 0) taiHookRelease(hk_ioread, ref_ioread);
+	if (hk_iopread >= 0) taiHookRelease(hk_iopread, ref_iopread);
 }
 
 /* ------------------------------------------------------------------ */
@@ -609,7 +654,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.7.4 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.7.5 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

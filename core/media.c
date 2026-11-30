@@ -53,7 +53,8 @@ typedef struct {
 	int win_len;
 } mtrack;
 
-typedef struct { long long out, src; unsigned len; unsigned char t; } mchunk;
+typedef struct { long long out, src; unsigned len, ns; unsigned char t; } mchunk; /* ns = samples */
+#define CHUNK_MS 1000 /* interleave granularity, like ffmpeg's muxes (which the app plays fine) */
 
 struct ytc_media {
 	char key[20];
@@ -336,14 +337,14 @@ static void write_stbl(buf *b, mtrack *t, const mchunk *c, int nc, int ti, int c
 			box_end(b, at);
 		}
 	}
-	/* stsc: one chunk per fragment */
+	/* stsc */
 	at = fbox_begin(b, "stsc", 0, 0); cnt_at = b->len; put32(b, 0);
 	entries = 0;
-	int chunk_no = 0, prev = -1;
-	for (int i = 0; i < t->nf; i++) {
-		if (!t->f[i].ns) continue;
+	unsigned chunk_no = 0, prev = 0;
+	for (int i = 0; i < nc; i++) {
+		if (c[i].t != ti) continue;
 		chunk_no++;
-		if (t->f[i].ns != prev) { put32(b, (unsigned)chunk_no); put32(b, (unsigned)t->f[i].ns); put32(b, 1); entries++; prev = t->f[i].ns; }
+		if (c[i].ns != prev) { put32(b, chunk_no); put32(b, c[i].ns); put32(b, 1); entries++; prev = c[i].ns; }
 	}
 	{ unsigned char *p = (unsigned char *)b->p + cnt_at; p[0] = entries >> 24; p[1] = entries >> 16; p[2] = entries >> 8; p[3] = entries; }
 	box_end(b, at);
@@ -512,32 +513,62 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 		}
 		t->mu = ytc_mutex_new();
 	}
-	/* Chunk order: an audio chunk goes before the video chunk it overlaps, i.e. audio
-	 * leads. The app's player stops downloading where the last *video* chunk ends,
-	 * so a trailing audio chunk was never fetched (the last seconds had no sound,
-	 * then "An error has occurred", and replays tried to resume the download). */
-	m->c = ytc_malloc((total ? total : 1) * sizeof(mchunk));
+	/* Chunks of about CHUNK_MS each (fragments are 5-10 s), interleaved by time with
+	 * audio leading: an audio chunk goes before the video chunk it overlaps. The file
+	 * then looks like the ffmpeg muxes the bridge server made, which the app plays. */
+	int ncap[2] = {0, 0};
+	for (int ti = 0; ti < 2; ti++) {
+		mtrack *t = &m->t[ti];
+		unsigned long long lim = (unsigned long long)t->timescale * CHUNK_MS / 1000, acc = 0;
+		for (int i = 0; i < t->nf; i++) {
+			if (t->f[i].ns) ncap[ti]++;
+			acc = 0;
+			for (int s = 0; s < t->f[i].ns; s++) { acc += t->f[i].s[s].dur; if (acc >= lim && s + 1 < t->f[i].ns) { ncap[ti]++; acc = 0; } }
+		}
+	}
+	m->c = ytc_malloc((ncap[0] + ncap[1] + 1) * sizeof(mchunk));
 	if (!m->c) { media_free(m); return 0; }
-	int i0 = 0, i1 = 0;
-	unsigned long long ts0 = 0, ts1 = 0; /* start time of the next fragment, in each track's timescale */
-	while (i0 < m->t[0].nf || i1 < m->t[1].nf) {
+	/* per-track cursors: fragment, sample within it, upstream offset, start time */
+	int fi[2] = {0, 0}, si[2] = {0, 0};
+	long long src[2] = {0, 0};
+	unsigned long long ts[2] = {0, 0};
+	for (int ti = 0; ti < 2; ti++) if (m->t[ti].nf) src[ti] = m->t[ti].f[0].data_off;
+	for (;;) {
+		/* skip empty fragments / move to the next fragment */
+		for (int ti = 0; ti < 2; ti++) {
+			mtrack *t = &m->t[ti];
+			while (fi[ti] < t->nf && si[ti] >= t->f[fi[ti]].ns) { fi[ti]++; si[ti] = 0; if (fi[ti] < t->nf) src[ti] = t->f[fi[ti]].data_off; }
+		}
+		int have0 = fi[0] < m->t[0].nf, have1 = fi[1] < m->t[1].nf;
+		if (!have0 && !have1) break;
+		/* the next video chunk: its duration decides the order */
 		unsigned long long d0 = 0;
-		if (i0 < m->t[0].nf) for (int s = 0; s < m->t[0].f[i0].ns; s++) d0 += m->t[0].f[i0].s[s].dur;
+		int n0 = 0;
+		if (have0) {
+			mtrack *t = &m->t[0];
+			unsigned long long lim = (unsigned long long)t->timescale * CHUNK_MS / 1000;
+			mfrag *f = &t->f[fi[0]];
+			for (int s = si[0]; s < f->ns; s++) { d0 += f->s[s].dur; n0++; if (d0 >= lim) break; }
+		}
 		int take_video;
-		if (i0 >= m->t[0].nf) take_video = 0;
-		else if (i1 >= m->t[1].nf) take_video = 1;
+		if (!have0) take_video = 0;
+		else if (!have1) take_video = 1;
 		else /* video first only if it ends before the next audio chunk starts */
-			take_video = (ts0 + d0) * m->t[1].timescale <= ts1 * m->t[0].timescale;
-		mtrack *t = &m->t[take_video ? 0 : 1];
-		mfrag *f = &t->f[take_video ? i0 : i1];
-		unsigned long long fd = 0;
-		for (int s = 0; s < f->ns; s++) fd += f->s[s].dur;
-		if (take_video) { i0++; ts0 += fd; } else { i1++; ts1 += fd; }
-		if (!f->ns) continue;
+			take_video = (ts[0] + d0) * m->t[1].timescale <= ts[1] * m->t[0].timescale;
+		int ti = take_video ? 0 : 1;
+		mtrack *t = &m->t[ti];
+		mfrag *f = &t->f[fi[ti]];
+		unsigned long long lim = (unsigned long long)t->timescale * CHUNK_MS / 1000, d = 0;
+		unsigned len = 0, ns = 0;
+		for (int s = si[ti]; s < f->ns; s++) { d += f->s[s].dur; len += f->s[s].size & ~SYNC; ns++; if (d >= lim) break; }
 		mchunk *c = &m->c[m->nc++];
-		c->src = f->data_off;
-		c->len = f->data_len;
-		c->t = (unsigned char)(take_video ? 0 : 1);
+		c->src = src[ti];
+		c->len = len;
+		c->ns = ns;
+		c->t = (unsigned char)ti;
+		si[ti] += ns;
+		src[ti] += len;
+		ts[ti] += d;
 	}
 	if (build_head(m) < 0) { mlog("moov: out of memory for", id, -1); media_free(m); return 0; }
 	/* the header (up to ~1 MB for a long video) goes to a scratch file: the decoder
