@@ -495,7 +495,7 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 	int k = 0;
 	for (int ti = 0; ti < 2; ti++)
 		for (int i = 0; i < m->t[ti].nf; i++) { jobs[k].t = &m->t[ti]; jobs[k].f = &m->t[ti].f[i]; args[k] = &jobs[k]; k++; }
-	ytc_parallel(fetch_moof, args, total, ytc_cfg.workers * 2);
+	ytc_parallel(fetch_moof, args, total, 3); /* the Vita keeps at most 3 TLS connections */
 	ytc_free(jobs); ytc_free(args);
 	for (int ti = 0; ti < 2; ti++) {
 		mtrack *t = &m->t[ti];

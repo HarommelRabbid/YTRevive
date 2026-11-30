@@ -316,9 +316,16 @@ static int http_ready(void) {
 	return g_http_ready;
 }
 
-/* keep-alive connections, one per (slot, host); a TLS handshake costs ~0.5 s on the Vita */
-#define CONN_SLOTS 8
-static struct { char origin[96]; int conn; int busy; long long last; } g_cs[CONN_SLOTS];
+/* Keep-alive connections. TLS memory comes from the SceSsl pool the app sized
+ * at start-up, shared with the app: more than a few open TLS connections fail
+ * with SCE_SSL_ERROR_OUT_OF_MEMORY (0x80435022) / SCE_HTTP_ERROR_SSL (0x80431075).
+ * So: at most CONN_SLOTS connections, idle ones included; a request waits for
+ * a free slot; idle connections are closed after IDLE_MS. */
+#define CONN_SLOTS 3
+#define IDLE_MS 3000
+static struct { char origin[96]; int conn; int busy; unsigned int last_ms; } g_cs[CONN_SLOTS];
+
+static unsigned int ms_now(void) { return sceKernelGetProcessTimeLow() / 1000; }
 
 static void origin_of(const char *url, char *out, int max) {
 	const char *p = url;
@@ -330,43 +337,50 @@ static void origin_of(const char *url, char *out, int max) {
 	out[i] = 0;
 }
 
-/* returns slot index (or -1 for a temporary connection in *conn) */
+/* closes idle connections (all of them, or only those idle for IDLE_MS); call with ytc_lock held */
+static void close_idle_locked(int all) {
+	unsigned int now = ms_now();
+	for (int i = 0; i < CONN_SLOTS; i++)
+		if (!g_cs[i].busy && g_cs[i].conn > 0 && (all || now - g_cs[i].last_ms > IDLE_MS)) {
+			H.del_conn(g_cs[i].conn);
+			g_cs[i].conn = 0;
+		}
+}
+
+/* returns the slot index (always one: waits for a free slot) */
 static int conn_acquire(const char *url, int *conn, int fresh, int *reused) {
 	char origin[96];
 	origin_of(url, origin, sizeof(origin));
-	long long now = ytc_now();
 	int slot = -1;
-	ytc_lock();
-	if (!fresh)
-		for (int i = 0; i < CONN_SLOTS; i++)
-			if (!g_cs[i].busy && g_cs[i].conn > 0 && now - g_cs[i].last < 50 && !strcmp(g_cs[i].origin, origin)) { slot = i; break; }
-	if (slot < 0) {
-		for (int i = 0; i < CONN_SLOTS; i++)
-			if (!g_cs[i].busy && (slot < 0 || g_cs[i].conn <= 0 || g_cs[i].last < g_cs[slot].last)) slot = i;
-		if (slot >= 0) {
-			if (g_cs[slot].conn > 0) H.del_conn(g_cs[slot].conn);
-			g_cs[slot].conn = 0;
+	for (int waited = 0;; waited++) {
+		ytc_lock();
+		close_idle_locked(0);
+		if (!fresh)
+			for (int i = 0; i < CONN_SLOTS; i++)
+				if (!g_cs[i].busy && g_cs[i].conn > 0 && !strcmp(g_cs[i].origin, origin)) { slot = i; break; }
+		if (slot < 0) {
+			for (int i = 0; i < CONN_SLOTS; i++) /* prefer an empty slot, else the longest idle one */
+				if (!g_cs[i].busy && (slot < 0 || g_cs[i].conn <= 0 || (g_cs[slot].conn > 0 && g_cs[i].last_ms < g_cs[slot].last_ms))) slot = i;
+			if (slot >= 0 && g_cs[slot].conn > 0) { H.del_conn(g_cs[slot].conn); g_cs[slot].conn = 0; }
 		}
+		if (slot >= 0) g_cs[slot].busy = 1;
+		ytc_unlock();
+		if (slot >= 0) break;
+		sceKernelDelayThread(20 * 1000); /* all slots busy */
 	}
-	if (slot >= 0) g_cs[slot].busy = 1;
-	ytc_unlock();
 	*reused = 0;
-	if (slot >= 0 && g_cs[slot].conn > 0) { *conn = g_cs[slot].conn; *reused = 1; return slot; }
+	if (g_cs[slot].conn > 0) { *conn = g_cs[slot].conn; *reused = 1; return slot; }
 	int c = H.conn(g_tmpl, url, 1);
 	*conn = c;
-	if (slot >= 0) {
-		if (c > 0) { g_cs[slot].conn = c; strcpy(g_cs[slot].origin, origin); }
-		else g_cs[slot].busy = 0;
-		if (c <= 0) slot = -1;
-	}
+	if (c > 0) { g_cs[slot].conn = c; strcpy(g_cs[slot].origin, origin); }
 	return slot;
 }
 
 static void conn_release(int slot, int conn, int broken) {
-	if (slot < 0) { if (conn > 0) H.del_conn(conn); return; }
+	(void)conn;
 	ytc_lock();
-	if (broken) { H.del_conn(g_cs[slot].conn); g_cs[slot].conn = 0; }
-	g_cs[slot].last = ytc_now();
+	if (broken && g_cs[slot].conn > 0) { H.del_conn(g_cs[slot].conn); g_cs[slot].conn = 0; }
+	g_cs[slot].last_ms = ms_now();
 	g_cs[slot].busy = 0;
 	ytc_unlock();
 }
@@ -375,7 +389,7 @@ static int http_once(const char *method, const char *url, const ytc_header *hdrs
                      int *status, char **out, int *out_len, int fresh, int *reused) {
 	int conn = 0;
 	int slot = conn_acquire(url, &conn, fresh, reused);
-	if (conn <= 0) return conn ? conn : -1;
+	if (conn <= 0) { conn_release(slot, 0, 1); return conn ? conn : -1; }
 	int m = !strcmp(method, "POST") ? 1 : !strcmp(method, "HEAD") ? 2 : 0;
 	int req = H.req(conn, m, url, (unsigned long long)(body ? body_len : 0));
 	if (req < 0) { conn_release(slot, conn, 1); return req; }
@@ -421,6 +435,12 @@ int ytc_http(const char *method, const char *url, const ytc_header *hdrs, int nh
 		sceClibSnprintf(m, sizeof(m), "[core] http %08x (%s), retrying: %.100s", r, reused ? "reused" : "new", url);
 		ytr_log(m);
 		H.https_disable(1);
+		if (r == (int)0x80435022 || r == (int)0x80431075) { /* SSL pool exhausted: give idle connections back, let it settle */
+			ytc_lock();
+			close_idle_locked(1);
+			ytc_unlock();
+			sceKernelDelayThread(200 * 1000);
+		}
 		r = http_once(method, url, hdrs, nhdrs, body, body_len, status, out, out_len, 1, &reused);
 	}
 	if (r == 0 && g_gzip_ok && *out_len > 2 && (unsigned char)(*out)[0] == 0x1f && (unsigned char)(*out)[1] == 0x8b) {

@@ -353,7 +353,12 @@ static pager *destination(const char *name, const char *cid) {
 	pager *p = pager_get(key, PG_STATIC, cid, 0);
 	if (!p->started) {
 		p->started = p->done = 1;
-		cJSON *r = it_browse(cid, 0, 0);
+		cJSON *r;
+		if (!strncmp(cid, "q:", 2)) { /* a search: today's uploads by views */
+			char sp[32];
+			sp_param(3, 2, sp);
+			r = it_search(cid + 2, sp, 0);
+		} else r = it_browse(cid, 0, 0);
 		if (r) { vlist tmp; vlist_init(&tmp); extract_videos(r, &tmp); for (int i = 0; i < tmp.n; i++) vlist_push(&p->items, &tmp.v[i]); vlist_free(&tmp); }
 		cJSON_Delete(r);
 	}
@@ -390,7 +395,7 @@ static void standard_feed(ytc_response *resp, const req_url *u, const char *feed
 	pager *p = pager_get(key, PG_STATIC, 0, 0);
 	if (!p->started) {
 		p->started = p->done = 1;
-		static const char *const DEST[3][2] = {{"music", "UC-9-kyTW8ZkZNDHQJ6FgpwQ"}, {"news", "UCYfdidRxbB8Qhf0Nx7ioOYw"}, {"sports", "UCEgdi0XIXXZ-qJOFPf4JSKw"}};
+		static const char *const DEST[3][2] = {{"music", "UC-9-kyTW8ZkZNDHQJ6FgpwQ"}, {"news", "q:news"} /* the News page is 2.2 MB of JSON, too big for the Vita */, {"sports", "UCEgdi0XIXXZ-qJOFPf4JSKw"}};
 		vlist src[3];
 		for (int s = 0; s < 3; s++) { /* copy right away: a later pager_get may evict this pager */
 			vlist_init(&src[s]);
