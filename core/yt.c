@@ -198,6 +198,7 @@ static long long parse_iso(const char *s) {
 
 /* ------------------------------------------------------------------ InnerTube */
 static char g_visitor[160];
+int it_has_visitor(void) { return g_visitor[0] != 0; }
 
 static void json_escape(buf *b, const char *s) {
 	buf_putc(b, '"');
@@ -212,6 +213,7 @@ static void json_escape(buf *b, const char *s) {
 static const char WEB_UA[] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 static const char TV_UA[] = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 static const char VOS_UA[] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+const char *it_vos_ua(void) { return VOS_UA; }
 
 static cJSON *it_call_ex(int client, const char *endpoint, const char *body_inner, const char *token, int *http_status,
                          const char *fieldmask) {

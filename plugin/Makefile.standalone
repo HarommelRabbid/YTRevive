@@ -5,7 +5,7 @@ VITATOOLS ?= /opt/vitasdk/bin
 CFLAGS = -mcpu=cortex-a9 -mthumb -mfloat-abi=softfp -O2 -Wall -Wextra -Wno-unused-parameter \
          -ffreestanding -fno-builtin -fno-stack-protector -fno-common \
          -I$(VITAHEADERS)/include -I$(TAIHEN)
-CORE = ../core/buf.c ../core/yt.c ../core/gdata.c ../core/api.c ../core/cJSON.c
+CORE = ../core/buf.c ../core/yt.c ../core/gdata.c ../core/api.c ../core/media.c ../core/cJSON.c
 SRCS = src/main.c src/vita_platform.c src/minilibc.c $(CORE)
 # the core is plain C99 and gets the libc headers (declarations only; minilibc.c implements them)
 CORE_CFLAGS = -Os

@@ -17,6 +17,10 @@ selftest=0
 #     straight from YouTube (no server involved). Video playback and sign-in still use the server.
 # 0 = send everything to the server, like 1.4
 core=1
+# 1 = videos are played from the plugin itself (YouTube's separate video and audio streams are
+#     combined into one MP4 on the fly; 360p = itag 134, 720p = itag 136, audio = itag 140)
+# 0 = videos come from the server, like 1.5
+play=1
 # Region for the home feeds and search (two letters, e.g. US, GB, DE, JP)
 region=US
 # Offer 720p (HD) streams

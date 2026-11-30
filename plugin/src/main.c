@@ -19,6 +19,7 @@
  * Config: ux0:data/ytrevive/config.txt
  *   server=http://192.168.1.50:8787
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
+ *   play=1        play videos from the plugin (0 = from the server)
  *   region=US     region for feeds and search
  *   hd=1  ryd=1  workers=4  heap_mb=12
  *   rewrite_callback=1
@@ -147,6 +148,7 @@ static void load_config(void) {
 				else if (s_ieq_n(key, "core", 5)) g_core_cfg = (val[0] == '1');
 				else if (s_ieq_n(key, "hd", 3)) ytc_cfg.hd = (val[0] == '1');
 				else if (s_ieq_n(key, "ryd", 4)) ytc_cfg.ryd = (val[0] == '1');
+				else if (s_ieq_n(key, "play", 5)) ytc_cfg.play = (val[0] == '1');
 				else if (s_ieq_n(key, "enrich", 7)) ytc_cfg.enrich = (val[0] == '1');
 				else if (s_ieq_n(key, "workers", 8)) { int w = val[0] - '0'; if (w >= 1 && w <= 8) ytc_cfg.workers = w; }
 				else if (s_ieq_n(key, "heap_mb", 8)) {
@@ -509,7 +511,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.5.5 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.0 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

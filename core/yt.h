@@ -42,6 +42,8 @@ cJSON *it_search(const char *q, const char *params, const char *gl);
 cJSON *it_browse(const char *id, const char *params, const char *gl);
 cJSON *it_continue(const char *endpoint, const char *token);
 cJSON *it_next(const char *video_id);
+int it_has_visitor(void);
+const char *it_vos_ua(void);      /* User-Agent the visionos client's stream URLs expect */
 
 void extract_videos(const cJSON *root, vlist *out);
 char *continuation_token(const cJSON *root);              /* malloc'd or NULL */
@@ -49,5 +51,12 @@ void enrich(vlist *l);                                     /* fills metadata in 
 void meta_get(const char *id, ytc_video *out);             /* enriched copy for one id */
 
 void remember_name(const char *name, const char *cid);
+
+/* media.c: remuxed videos (ytc_media is declared in ytc.h) */
+void media_init(void);
+ytc_media *media_get(const char *video_id, int hd); /* builds or reuses; NULL if not playable */
+void media_release(ytc_media *m);
+long long media_size(ytc_media *m);
+ytc_media *media_build_urls(const char *video_url, long long video_index_end, const char *audio_url, long long audio_index_end);
 int resolve_channel(const char *user, char out[25]);
 #endif

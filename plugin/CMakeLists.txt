@@ -15,7 +15,7 @@ set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -nostdlib -fno-builtin")
 
 add_executable(ytrevive
   src/main.c src/vita_platform.c src/minilibc.c
-  ../core/buf.c ../core/yt.c ../core/gdata.c ../core/api.c ../core/cJSON.c
+  ../core/buf.c ../core/yt.c ../core/gdata.c ../core/api.c ../core/media.c ../core/cJSON.c
 )
 target_link_libraries(ytrevive
   taihen_stub

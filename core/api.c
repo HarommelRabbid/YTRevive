@@ -2,7 +2,7 @@
 #include <string.h>
 #include "gdata.h"
 
-ytc_config ytc_cfg = {"", "US", 1, 1, 1, 4};
+ytc_config ytc_cfg = {"", "US", 1, 1, 1, 4, 1};
 
 /* ------------------------------------------------------------------ url helpers */
 typedef struct { char path[512]; char query[1024]; } req_url;
@@ -97,7 +97,63 @@ static void resp_error(ytc_response *r, int status, const char *code, const char
 	resp_xml(r, status, &b);
 	r->content_type = "application/vnd.google.gdata.error+xml";
 }
-void ytc_response_free(ytc_response *r) { ytc_free(r->body); r->body = 0; }
+void ytc_response_free(ytc_response *r) {
+	ytc_free(r->body);
+	r->body = 0;
+	if (r->media) { media_release(r->media); r->media = 0; }
+}
+
+/* ------------------------------------------------------------------ video (/vp/ID/itag) */
+static int parse_range(const char *h, long long size, long long *a, long long *b) {
+	if (!h || strncmp(h, "bytes=", 6)) return 0;
+	const char *p = h + 6, *dash = strchr(p, '-');
+	if (!dash) return 0;
+	if (dash == p) { long long n = ytc_atoll(dash + 1); if (n <= 0) return 0; *a = size > n ? size - n : 0; *b = size - 1; return 1; }
+	*a = ytc_atoll(p);
+	*b = dash[1] >= '0' && dash[1] <= '9' ? ytc_atoll(dash + 1) : size - 1;
+	if (*b >= size) *b = size - 1;
+	return *a <= *b ? 1 : -1;
+}
+
+static void video(ytc_response *resp, const char *id, int itag, int head, const char *range) {
+	int hd = ytc_cfg.hd && (itag == 22 || itag == 37 || itag == 38);
+	ytc_media *m = media_get(id, hd);
+	resp->handled = 1;
+	if (!m) {
+		static const char msg[] = "video unavailable\n";
+		resp->status = 404;
+		resp->content_type = "text/plain";
+		resp->body = ytc_strdup(msg);
+		resp->body_len = (int)sizeof(msg) - 1;
+		return;
+	}
+	long long size = media_size(m), a = 0, b = size - 1;
+	int pr = parse_range(range, size, &a, &b);
+	if (pr < 0) {
+		resp->status = 416;
+		resp->content_type = "text/plain";
+		resp->body = ytc_strdup("");
+		buf h; buf_init(&h);
+		buf_puts(&h, "Content-Range: bytes */"); buf_putll(&h, size); buf_puts(&h, "\r\n");
+		strncpy(resp->headers, h.p, sizeof(resp->headers) - 1);
+		buf_free(&h);
+		media_release(m);
+		return;
+	}
+	resp->status = pr ? 206 : 200;
+	resp->content_type = "video/mp4";
+	resp->media_start = a;
+	resp->media_len = b - a + 1;
+	/* PAF's HttpFile fails with 0x80AF5053 without Last-Modified */
+	buf h; buf_init(&h);
+	buf_puts(&h, "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nAccept-Ranges: bytes\r\nETag: \"");
+	buf_puts(&h, id); buf_putc(&h, '-'); buf_putll(&h, size); buf_puts(&h, "\"\r\n");
+	if (pr) { buf_puts(&h, "Content-Range: bytes "); buf_putll(&h, a); buf_putc(&h, '-'); buf_putll(&h, b); buf_putc(&h, '/'); buf_putll(&h, size); buf_puts(&h, "\r\n"); }
+	strncpy(resp->headers, h.p, sizeof(resp->headers) - 1);
+	buf_free(&h);
+	if (head) media_release(m);
+	else resp->media = m;
+}
 
 /* ------------------------------------------------------------------ pagers */
 enum { PG_SEARCH, PG_RELATED, PG_UPLOADS, PG_PLAYLIST, PG_STATIC };
@@ -610,10 +666,11 @@ static int seg(const char *path, int idx, char *out, int max) { /* idx-th path s
 void ytc_init(void) {
 	cJSON_Hooks h = {ytc_malloc, ytc_free};
 	cJSON_InitHooks(&h);
+	media_init();
 }
 
 /* dry = 1: only report whether the request would be handled (no network, no side effects) */
-static int dispatch(const char *method, const char *url, const char *body, ytc_response *resp, int dry) {
+static int dispatch(const char *method, const char *url, const char *range, const char *body, ytc_response *resp, int dry) {
 	req_url u;
 	parse_url(url, &u);
 	int get = !strcmp(method, "GET");
@@ -637,6 +694,10 @@ static int dispatch(const char *method, const char *url, const char *body, ytc_r
 		return 1;
 	}
 	if (get && !strcmp(u.path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
+	if (ytc_cfg.play && (get || !strcmp(method, "HEAD")) && !strcmp(s[0], "vp") && strlen(s[1]) == 11 && s[2][0]) {
+		if (!dry) video(resp, s[1], (int)ytc_atoll(s[2]), !get, range);
+		return 1;
+	}
 	if (strcmp(s[0], "feeds") || strcmp(s[1], "api")) return 0;
 
 	if (get && !strcmp(s[2], "standardfeeds")) { if (!dry) standard_feed(resp, &u, s[4][0] ? s[4] : s[3]); return 1; }
@@ -713,10 +774,11 @@ static int dispatch(const char *method, const char *url, const char *body, ytc_r
 	return 0;
 }
 
-int ytc_wants(const char *method, const char *url) { return dispatch(method, url, 0, 0, 1); }
+int ytc_wants(const char *method, const char *url) { return dispatch(method, url, 0, 0, 0, 1); }
 
-void ytc_handle(const char *method, const char *url, const char *auth, const char *body, int body_len, ytc_response *resp) {
+void ytc_handle(const char *method, const char *url, const char *auth, const char *range, const char *body, int body_len,
+                ytc_response *resp) {
 	(void)auth; (void)body_len;
 	memset(resp, 0, sizeof(*resp));
-	dispatch(method, url, body, resp, 0);
+	dispatch(method, url, range, body, resp, 0);
 }

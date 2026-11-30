@@ -37,7 +37,8 @@ static void tag(buf *b, const char *name, const char *text) {
 static const char *uid_of(const char *cid) { return (cid && !strncmp(cid, "UC", 2)) ? cid + 2 : (cid ? cid : ""); }
 
 void gd_media_url(buf *b, const char *vid, int itag) {
-	buf_puts(b, ytc_cfg.server);
+	/* with play=1 the core serves the video itself (the plugin intercepts gdata.youtube.com) */
+	buf_puts(b, ytc_cfg.play ? GDATA : ytc_cfg.server);
 	buf_puts(b, "/vp/"); buf_puts(b, vid); buf_putc(b, '/'); buf_putll(b, itag);
 	buf_puts(b, "?itag="); buf_putll(b, itag); buf_puts(b, "&type=video%2Fmp4%3B");
 }
@@ -84,7 +85,7 @@ void gd_video_entry(buf *b, const ytc_video *v, int root, const char *favorite_i
 	buf_puts(b, "<media:group>");
 	buf_puts(b, "<media:category scheme='http://gdata.youtube.com/schemas/2007/categories.cat'"); attr(b, "label", cat); buf_putc(b, '>');
 	buf_xml(b, cat); buf_puts(b, "</media:category>");
-	if (!v->live && ytc_cfg.server[0]) {
+	if (!v->live && (ytc_cfg.play || ytc_cfg.server[0])) {
 		for (int i = 0; i < (ytc_cfg.hd ? 2 : 1); i++) {
 			int itag = i ? 22 : 18;
 			buf_puts(b, "<media:content url='"); { buf u; buf_init(&u); gd_media_url(&u, vid, itag); buf_xml(b, u.p); buf_free(&u); }

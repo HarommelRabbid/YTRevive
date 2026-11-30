@@ -100,7 +100,7 @@ Every option can be passed as `--option-name value` or as an environment variabl
 
 ### Built-in bridge (plugin 1.5)
 
-Since 1.5 the plugin answers most of the app's requests by itself, straight from YouTube: home feeds, categories, search, related videos, comments, channel pages, uploads and playlists. Video playback and sign-in still go through the server, so keep `server=` set for now. The relevant config keys are `core=1` (set `core=0` to send everything to the server like 1.4), `region=`, `hd=`, `ryd=`, `workers=` and `heap_mb=`; see `config.txt.example`. With `log=1`, every request the plugin answers itself shows up as a `[core] GET ... -> 200, N bytes, T ms` line.
+Since 1.5 the plugin answers most of the app's requests by itself, straight from YouTube: home feeds, categories, search, related videos, comments, channel pages, uploads and playlists. Since 1.6 videos play from the plugin too: it combines YouTube's separate H.264 video and AAC audio streams into one MP4 on the fly, so playback starts after a few seconds instead of after a full download (`play=1`; `play=0` uses the server). Sign-in and the signed-in feeds still go through the server for now. The relevant config keys are `core=1` (set `core=0` to send everything to the server like 1.4), `region=`, `hd=`, `ryd=`, `workers=` and `heap_mb=`; see `config.txt.example`. With `log=1`, every request the plugin answers itself shows up as a `[core] GET ... -> 200, N bytes, T ms` line.
 
 ### Signing in
 

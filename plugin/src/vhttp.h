@@ -19,9 +19,11 @@ typedef struct {
 	int method;
 	char *url, *auth, *body;
 	int body_len;
-	int sent, pos;
+	int sent;
+	long long pos;
 	ytc_response resp;
-	char headers[256];
+	char range[64];
+	char headers[512];
 } vreq;
 static vreq g_vreq[VREQ_SLOTS];
 static int g_core = 1;  /* config core=1 */
@@ -109,7 +111,9 @@ static int vreq_create(int method, const char *url) {
 			v->method = method;
 			v->url = ytc_strdup(url);
 			v->auth = v->body = 0;
-			v->body_len = v->sent = v->pos = 0;
+			v->body_len = v->sent = 0;
+			v->pos = 0;
+			v->range[0] = 0;
 			sceClibMemset(&v->resp, 0, sizeof(v->resp));
 			v->headers[0] = 0;
 			if (!v->url) { v->used = 0; return 0; }
@@ -130,6 +134,7 @@ static int hook_v_AddRequestHeader(int id, const char *name, const char *value, 
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_hdr, id, name, value, mode);
 	if (name && value && s_ieq_n(name, "Authorization", 14)) { ytc_free(v->auth); v->auth = ytc_strdup(value); }
+	if (name && value && s_ieq_n(name, "Range", 6)) s_copy(v->range, value, sizeof(v->range));
 	return 0;
 }
 static int hook_v_SetAcceptEncodingGZIPEnabled(int id, int en) {
@@ -147,33 +152,47 @@ static int vreq_send(vreq *v, const void *data, unsigned int size) {
 		if (v->body) { sceClibMemcpy(v->body, data, size); v->body[size] = 0; v->body_len = (int)size; }
 	}
 	unsigned int t0 = sceKernelGetProcessTimeLow();
-	vp_handle(method_name(v->method), v->url, v->auth, v->body, v->body_len, &v->resp);
+	vp_handle(method_name(v->method), v->url, v->auth, v->range[0] ? v->range : 0, v->body, v->body_len, &v->resp);
 	if (!v->resp.handled) { /* should not happen: ytc_wants said yes */
 		v->resp.handled = 1;
 		v->resp.status = 503;
 		v->resp.content_type = "text/plain";
 	}
 	v->sent = 1;
+	long long clen = v->resp.media_len ? v->resp.media_len : v->resp.body_len;
 	sceClibSnprintf(v->headers, sizeof(v->headers),
-	                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nGData-Version: 2.1\r\nConnection: keep-alive\r\n\r\n",
+	                "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %lld\r\n%sGData-Version: 2.1\r\nConnection: keep-alive\r\n\r\n",
 	                v->resp.status, v->resp.status < 300 ? "OK" : "Error", v->resp.content_type ? v->resp.content_type : "text/plain",
-	                v->resp.body_len);
-	log_printf("[core] %s %s -> %d, %d bytes, %u ms", method_name(v->method), v->url, v->resp.status, v->resp.body_len,
-	           (sceKernelGetProcessTimeLow() - t0) / 1000);
+	                clen, v->resp.headers);
+	log_printf("[core] %s %s%s%s -> %d, %lld bytes, %u ms", method_name(v->method), v->url, v->range[0] ? " " : "", v->range,
+	           v->resp.status, clen, (sceKernelGetProcessTimeLow() - t0) / 1000);
 	return 0;
 }
 
 static int hook_v_GetResponseContentLength(int id, unsigned long long *len) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_len, id, len);
-	if (len) *len = (unsigned long long)v->resp.body_len;
+	if (len) *len = (unsigned long long)(v->resp.media_len ? v->resp.media_len : v->resp.body_len);
 	return 0;
 }
 static int hook_v_ReadData(int id, void *data, unsigned int size) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_read, id, data, size);
-	int left = v->resp.body_len - v->pos;
-	if (left <= 0 || v->method == 2) return 0;
+	if (v->method == 2) return 0;
+	if (v->resp.media) { /* video: streamed from googlevideo on the media thread */
+		long long left = v->resp.media_len - v->pos;
+		if (left <= 0) return 0;
+		int want = (long long)size < left ? (int)size : (int)left;
+		int n = vp_media_read(v->resp.media, v->resp.media_start + v->pos, (char *)data, want);
+		if (n <= 0) {
+			log_printf("[core] video read failed (%d) at %lld of %lld", n, v->pos, v->resp.media_len);
+			return (int)0x80431082; /* the player reports a network error */
+		}
+		v->pos += n;
+		return n;
+	}
+	int left = v->resp.body_len - (int)v->pos;
+	if (left <= 0) return 0;
 	int n = (int)size < left ? (int)size : left;
 	sceClibMemcpy(data, v->resp.body + v->pos, n);
 	v->pos += n;
@@ -190,6 +209,7 @@ static int hook_v_AbortRequest(int id) { return vreq_get(id) ? 0 : TAI_CONTINUE(
 static int hook_v_DeleteRequest(int id) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_delreq, id);
+	if (v->resp.media) log_printf("[core] video request closed after %lld of %lld bytes", v->pos, v->resp.media_len);
 	ytc_free(v->url); ytc_free(v->auth); ytc_free(v->body);
 	ytc_response_free(&v->resp);
 	v->url = v->auth = v->body = 0;

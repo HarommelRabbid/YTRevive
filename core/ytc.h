@@ -27,6 +27,10 @@ long long ytc_now(void);                 /* unix time, seconds */
 void ytc_log(const char *msg);           /* one line */
 void ytc_lock(void);                     /* global mutex for core caches */
 void ytc_unlock(void);
+void *ytc_mutex_new(void);               /* a separate (non-recursive) mutex */
+void ytc_mutex_lock(void *m);
+void ytc_mutex_unlock(void *m);
+void ytc_mutex_free(void *m);
 typedef void (*ytc_job_fn)(void *arg);
 void ytc_parallel(ytc_job_fn fn, void **args, int n, int workers); /* runs fn(args[i]) for all i, returns when done */
 
@@ -38,25 +42,37 @@ typedef struct {
 	int ryd;            /* likes/dislikes from returnyoutubedislikeapi.com */
 	int enrich;         /* per-video metadata (description, exact views/date) */
 	int workers;        /* parallel requests for enrichment */
+	int play;           /* 1 = videos are remuxed by the core (/vp/ on gdata.youtube.com), 0 = served by `server` */
 } ytc_config;
 
 extern ytc_config ytc_cfg;
 void ytc_init(void);
 
 /* ------------------------------------------------------------------ requests */
+typedef struct ytc_media ytc_media;  /* a remuxed video (media.c) */
+
 typedef struct {
 	int handled;        /* 0 = core does not handle this request (forward it) */
 	int status;
 	const char *content_type;
 	char *body;         /* ytc_malloc'd */
 	int body_len;
+	/* streamed body instead of `body`: bytes [media_start, media_start + media_len) of `media`,
+	 * read with ytc_media_read(); released by ytc_response_free */
+	ytc_media *media;
+	long long media_start, media_len;
+	char headers[256];  /* extra response header lines, "Name: value\r\n" each */
 } ytc_response;
 
+/* reads up to n bytes at off; returns bytes read (0 = end) or <0 on error. May block on the network. */
+int ytc_media_read(ytc_media *m, long long off, char *dst, int n);
+
 /* method "GET"/"POST"/..., url absolute (http://gdata.youtube.com/...),
- * auth = value of the Authorization header or NULL, body may be NULL. */
+ * auth / range = values of the Authorization / Range headers or NULL, body may be NULL. */
 /* 1 if ytc_handle would answer this request itself (cheap, no network) */
 int ytc_wants(const char *method, const char *url);
-void ytc_handle(const char *method, const char *url, const char *auth, const char *body, int body_len, ytc_response *resp);
+void ytc_handle(const char *method, const char *url, const char *auth, const char *range, const char *body, int body_len,
+                ytc_response *resp);
 void ytc_response_free(ytc_response *r);
 
 /* ------------------------------------------------------------------ utilities shared by the core */

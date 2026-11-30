@@ -34,6 +34,10 @@ void ytc_log(const char *m) { fprintf(stderr, "[ytc] %s\n", m); }
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 void ytc_lock(void) { pthread_mutex_lock(&g_mu); }
 void ytc_unlock(void) { pthread_mutex_unlock(&g_mu); }
+void *ytc_mutex_new(void) { pthread_mutex_t *m = malloc(sizeof(*m)); pthread_mutex_init(m, 0); return m; }
+void ytc_mutex_lock(void *m) { pthread_mutex_lock(m); }
+void ytc_mutex_unlock(void *m) { pthread_mutex_unlock(m); }
+void ytc_mutex_free(void *m) { pthread_mutex_destroy(m); free(m); }
 
 typedef struct { ytc_job_fn fn; void **args; int n, next; pthread_mutex_t mu; } pool;
 static void *pool_worker(void *a) {
@@ -86,6 +90,8 @@ int ytc_http(const char *method, const char *url, const ytc_header *hdrs, int nh
 	curl_easy_setopt(c, CURLOPT_TIMEOUT, 30L);
 	curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");
 	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
+	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L); /* googlevideo redirects range requests */
+	curl_easy_setopt(c, CURLOPT_MAXREDIRS, 5L);
 	if (!strcmp(method, "POST")) {
 		curl_easy_setopt(c, CURLOPT_POST, 1L);
 		curl_easy_setopt(c, CURLOPT_POSTFIELDS, body ? body : "");
@@ -131,6 +137,9 @@ static void *serve(void *a) {
 	if (hdr_end < 0) { close(fd); free(req); return 0; }
 	char method[8] = "", path[4096] = "", auth[1024] = "";
 	sscanf(req, "%7s %4095s", method, path);
+	char range[128] = "";
+	char *rg = strcasestr(req, "\r\nRange:");
+	if (rg && rg < req + hdr_end) { rg += 8; while (*rg == ' ') rg++; sscanf(rg, "%127[^\r]", range); }
 	char *au = strcasestr(req, "\r\nAuthorization:");
 	if (au) { au += 16; while (*au == ' ') au++; sscanf(au, "%1023[^\r]", auth); }
 	char url[4200];
@@ -139,14 +148,28 @@ static void *serve(void *a) {
 	struct timespec t0, t1;
 	clock_gettime(CLOCK_MONOTONIC, &t0);
 	ytc_response r;
-	ytc_handle(method, url, auth[0] ? auth : 0, req + hdr_end, len - hdr_end, &r);
+	ytc_handle(method, url, auth[0] ? auth : 0, range[0] ? range : 0, req + hdr_end, len - hdr_end, &r);
 	clock_gettime(CLOCK_MONOTONIC, &t1);
 	char head[512];
 	if (r.handled) {
-		int hl = snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n",
-		                  r.status, r.content_type, r.body_len);
+		long long clen = r.media_len ? r.media_len : r.body_len;
+		int hl = snprintf(head, sizeof(head), "HTTP/1.1 %d X\r\nContent-Type: %s\r\nContent-Length: %lld\r\n%sConnection: close\r\n\r\n",
+		                  r.status, r.content_type, clen, r.headers);
 		send_all(fd, head, hl);
-		if (strcmp(method, "HEAD")) send_all(fd, r.body, r.body_len);
+		if (strcmp(method, "HEAD")) {
+			if (r.media) { /* stream it, like the Vita's ReadData loop */
+				char *chunk = malloc(64 * 1024);
+				long long pos = r.media_start, end = r.media_start + r.media_len;
+				while (pos < end) {
+					int want = end - pos < 64 * 1024 ? (int)(end - pos) : 64 * 1024;
+					int n = ytc_media_read(r.media, pos, chunk, want);
+					if (n <= 0) { fprintf(stderr, "media read %d at %lld\n", n, pos); break; }
+					if (send(fd, chunk, n, MSG_NOSIGNAL) != n) break;
+					pos += n;
+				}
+				free(chunk);
+			} else send_all(fd, r.body, r.body_len);
+		}
 	} else {
 		const char *m = "not handled by core\n";
 		int hl = snprintf(head, sizeof(head), "HTTP/1.1 501 X\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", (int)strlen(m));

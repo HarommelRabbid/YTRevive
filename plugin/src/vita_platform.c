@@ -66,6 +66,17 @@ void ytc_log(const char *m) { ytr_log(m); }
 void ytc_lock(void) { sceKernelLockLwMutex(&g_core_mu, 1, NULL); }
 void ytc_unlock(void) { sceKernelUnlockLwMutex(&g_core_mu, 1); }
 
+/* separate mutexes; the work area lives in the heap (user memory, 8-byte aligned) */
+void *ytc_mutex_new(void) {
+	SceKernelLwMutexWork *w = ytc_malloc(sizeof(SceKernelLwMutexWork)); /* mspace allocations are 8-byte aligned */
+	if (!w) return 0;
+	if (sceKernelCreateLwMutex(w, "ytr_mu", 0, 0, NULL) < 0) { ytc_free(w); return 0; }
+	return w;
+}
+void ytc_mutex_lock(void *m) { if (m) sceKernelLockLwMutex((SceKernelLwMutexWork *)m, 1, NULL); }
+void ytc_mutex_unlock(void *m) { if (m) sceKernelUnlockLwMutex((SceKernelLwMutexWork *)m, 1); }
+void ytc_mutex_free(void *m) { if (m) { sceKernelDeleteLwMutex((SceKernelLwMutexWork *)m); ytc_free(m); } }
+
 /* ------------------------------------------------------------------ threads */
 typedef struct { ytc_job_fn fn; void **args; int n; volatile int next; } pool;
 
@@ -111,10 +122,11 @@ typedef int (*f_del)(int);
 typedef int (*f_flags)(unsigned int);
 typedef int (*f_timeout)(int, unsigned int);
 typedef int (*f_gzip)(int, int);
+typedef int (*f_redirect)(int, int);
 
 static struct {
 	f_tmpl tmpl; f_conn conn; f_req req; f_hdr hdr; f_send send; f_status status; f_read read;
-	f_del del_req, del_conn; f_flags https_disable; f_timeout t_conn, t_recv, t_send, t_resolve; f_gzip gzip;
+	f_del del_req, del_conn; f_flags https_disable; f_timeout t_conn, t_recv, t_send, t_resolve; f_gzip gzip; f_redirect redirect;
 } H;
 static int g_http_ready, g_tmpl = -1, g_gzip_ok = 1;
 
@@ -125,6 +137,7 @@ static int http_resolve(void) {
 		{&H.send, 0x9CA58B99}, {&H.status, 0x27071691}, {&H.read, 0x7EDE3979}, {&H.del_req, 0x3D3D29AD},
 		{&H.del_conn, 0xF0F65C15}, {&H.https_disable, 0xC6D60403}, {&H.t_conn, 0x237CA86E},
 		{&H.t_recv, 0x94BF196E}, {&H.t_send, 0x8AE3F008}, {&H.t_resolve, 0x8455B5B3}, {&H.gzip, 0x7295C704},
+		{&H.redirect, 0x34891C3F},
 	};
 	for (unsigned i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
 		unsigned int f = 0;
@@ -145,6 +158,7 @@ static int http_ready(void) {
 			H.t_recv(g_tmpl, 20 * 1000 * 1000);
 			H.t_send(g_tmpl, 20 * 1000 * 1000);
 			H.https_disable(1 /* SCE_HTTPS_FLAG_SERVER_VERIFY */);
+			H.redirect(g_tmpl, 1); /* googlevideo answers range requests with 302 */
 			g_http_ready = 1;
 		}
 	}
@@ -274,13 +288,13 @@ int ytc_http(const char *method, const char *url, const ytc_header *hdrs, int nh
  * threads are not ours to size, so requests run here and the caller waits. */
 static SceUID g_job_sema = -1, g_done_sema = -1, g_router = -1;
 static SceKernelLwMutexWork g_router_mu __attribute__((aligned(8)));
-static struct { const char *method, *url, *auth, *body; int body_len; ytc_response *resp; } g_job;
+static struct { const char *method, *url, *auth, *range, *body; int body_len; ytc_response *resp; } g_job;
 
 static int router_main(SceSize argc, void *argp) {
 	for (;;) {
 		if (sceKernelWaitSema(g_job_sema, 1, NULL) < 0) break;
 		if (!g_job.resp) break;
-		ytc_handle(g_job.method, g_job.url, g_job.auth, g_job.body, g_job.body_len, g_job.resp);
+		ytc_handle(g_job.method, g_job.url, g_job.auth, g_job.range, g_job.body, g_job.body_len, g_job.resp);
 		sceKernelSignalSema(g_done_sema, 1);
 	}
 	return 0;
@@ -295,10 +309,49 @@ int vp_start_router(void) {
 	return sceKernelStartThread(g_router, 0, NULL);
 }
 
-void vp_handle(const char *method, const char *url, const char *auth, const char *body, int body_len, ytc_response *resp) {
+void vp_handle(const char *method, const char *url, const char *auth, const char *range, const char *body, int body_len,
+               ytc_response *resp) {
 	sceKernelLockLwMutex(&g_router_mu, 1, NULL);
-	g_job.method = method; g_job.url = url; g_job.auth = auth; g_job.body = body; g_job.body_len = body_len; g_job.resp = resp;
+	g_job.method = method; g_job.url = url; g_job.auth = auth; g_job.range = range; g_job.body = body; g_job.body_len = body_len;
+	g_job.resp = resp;
 	sceKernelSignalSema(g_job_sema, 1);
 	sceKernelWaitSema(g_done_sema, 1, NULL);
 	sceKernelUnlockLwMutex(&g_router_mu, 1);
+}
+
+/* ------------------------------------------------------------------ media thread */
+/* The player's ReadData calls block on googlevideo; they run here, not on the app's thread. */
+static SceUID g_mjob_sema = -1, g_mdone_sema = -1, g_mthread = -1;
+static SceKernelLwMutexWork g_media_mu __attribute__((aligned(8)));
+static struct { ytc_media *m; long long off; char *dst; int n, result; } g_mjob;
+
+static int media_main(SceSize argc, void *argp) {
+	for (;;) {
+		if (sceKernelWaitSema(g_mjob_sema, 1, NULL) < 0) break;
+		g_mjob.result = ytc_media_read(g_mjob.m, g_mjob.off, g_mjob.dst, g_mjob.n);
+		sceKernelSignalSema(g_mdone_sema, 1);
+	}
+	return 0;
+}
+
+int vp_media_read(ytc_media *m, long long off, char *dst, int n) {
+	if (g_mthread < 0) {
+		ytc_lock();
+		if (g_mthread < 0) {
+			sceKernelCreateLwMutex(&g_media_mu, "ytr_media", 0, 0, NULL);
+			g_mjob_sema = sceKernelCreateSema("ytr_mjob", 0, 0, 1, NULL);
+			g_mdone_sema = sceKernelCreateSema("ytr_mdone", 0, 0, 1, NULL);
+			SceUID t = sceKernelCreateThread("ytr_media", media_main, 0x10000100, 0x20000, 0, 0, NULL);
+			if (t >= 0 && sceKernelStartThread(t, 0, NULL) >= 0) g_mthread = t;
+		}
+		ytc_unlock();
+		if (g_mthread < 0) return -1;
+	}
+	sceKernelLockLwMutex(&g_media_mu, 1, NULL);
+	g_mjob.m = m; g_mjob.off = off; g_mjob.dst = dst; g_mjob.n = n;
+	sceKernelSignalSema(g_mjob_sema, 1);
+	sceKernelWaitSema(g_mdone_sema, 1, NULL);
+	int r = g_mjob.result;
+	sceKernelUnlockLwMutex(&g_media_mu, 1);
+	return r;
 }

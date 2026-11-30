@@ -6,6 +6,10 @@
 plugin/build/
 core/host/ytc_host
 core/host/wants_test
+core/host/remux_test
+core/host/player_dump
+core/host/range_dump
+core/host/url_dump
 # python
 __pycache__/
 *.pyc
