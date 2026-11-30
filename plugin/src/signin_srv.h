@@ -2,7 +2,7 @@
  *
  * The system browser refuses data: URLs (sceAppUtilLaunchWebBrowserCB 0x80100600),
  * so the page with the device code comes from a tiny HTTP server in the app's
- * process. The page refreshes itself every 5 s; each refresh asks the core whether
+ * process, at the Vita's own Wi-Fi address (the browser could not reach 127.0.0.1). The page refreshes itself every 5 s; each refresh asks the core whether
  * the user has approved (/signin/poll). Once they have, it redirects to the app's
  * callback with code=<sid>, the browser closes, and the app trades the code at
  * /o/oauth2/token (answered by core/auth.c with the tokens it already has).
@@ -81,11 +81,11 @@ static int srv_main(SceSize argc, void *argp) {
 	a.len = sizeof(a);
 	a.family = 2;
 	a.port = (unsigned short)((SIGNIN_PORT >> 8) | ((SIGNIN_PORT & 0xFF) << 8));
-	a.addr = 0x0100007F; /* 127.0.0.1 */
+	a.addr = 0; /* any address: the browser is another process and can't reach the app's 127.0.0.1 */
 	int r = N.bind(ls, &a, sizeof(a));
 	if (r >= 0) r = N.listen(ls, 4);
 	if (r < 0) { log_printf("[signin] bind/listen %08x", r); N.close(ls); g_srv_up = 0; return 0; }
-	log_printf("[signin] page server on 127.0.0.1:%d", SIGNIN_PORT);
+	log_printf("[signin] page server on port %d", SIGNIN_PORT);
 	for (;;) {
 		net_sockaddr_in from;
 		unsigned int fl = sizeof(from);
@@ -94,6 +94,7 @@ static int srv_main(SceSize argc, void *argp) {
 		char req[512];
 		int n = N.recv(s, req, sizeof(req) - 1, 0);
 		req[n > 0 ? n : 0] = 0;
+		{ char line[64]; int i = 0; while (i < 63 && req[i] && req[i] != '\r' && req[i] != '\n') { line[i] = req[i]; i++; } line[i] = 0; log_printf("[signin] browser asked: %s", line); }
 		int poll = s_starts(req, "GET /poll");
 		if (!poll) srv_page(s, "", 1);
 		else {
@@ -117,7 +118,21 @@ static int srv_main(SceSize argc, void *argp) {
 	return 0;
 }
 
+/* the Vita's own address on the network (sceNetCtlInetGetInfo, IP address) */
+static int vita_ip(char out[16]) {
+	uintptr_t f = 0;
+	if ((taiGetModuleExportFunc("SceLibNetCtl", 0xC6083AE1, 0xB26D07F3, &f) < 0 || !f) &&
+	    (taiGetModuleExportFunc("SceNetCtl", 0xC6083AE1, 0xB26D07F3, &f) < 0 || !f)) { log_printf("[signin] NetCtl not found"); return 0; }
+	char info[256];
+	sceClibMemset(info, 0, sizeof(info));
+	int r = ((int (*)(int, void *))f)(15 /* SCE_NETCTL_INFO_GET_IP_ADDRESS */, info);
+	if (r < 0 || !info[0]) { log_printf("[signin] no IP address (%08x)", r); return 0; }
+	s_copy(out, info, 16);
+	return 1;
+}
+
 /* starts the server once; returns the page URL or NULL */
+static char g_srv_url[48];
 static const char *signin_server_url(void) {
 	if (!g_srv_up) {
 		if (!net_resolve()) return 0;
@@ -126,5 +141,9 @@ static const char *signin_server_url(void) {
 		if (t < 0 || sceKernelStartThread(t, 0, NULL) < 0) { g_srv_up = 0; return 0; }
 		sceKernelDelayThread(100 * 1000); /* let it bind */
 	}
-	return g_srv_up ? "http://127.0.0.1:8790/" : 0;
+	if (!g_srv_up) return 0;
+	char ip[16];
+	if (!vita_ip(ip)) s_copy(ip, "127.0.0.1", sizeof(ip));
+	sceClibSnprintf(g_srv_url, sizeof(g_srv_url), "http://%s:%d/", ip, SIGNIN_PORT);
+	return g_srv_url;
 }
