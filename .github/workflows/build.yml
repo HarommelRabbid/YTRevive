@@ -1,12 +1,15 @@
 name: Build
 
 # Every push builds ytrevive.suprx (download it from the run's artifacts).
-# Pushing a tag (CalVer, e.g. 26-11-30) also publishes a GitHub release with the
-# plugin, the example config and docs/release-notes/<tag>.md as its text.
+# A new tag (CalVer, e.g. 26-11-30), pushed or made by publishing a release on
+# GitHub, also publishes that release with the plugin, the example config and
+# docs/release-notes/<tag>.md as its text.
 on:
   push:
     branches: [main]
     tags: ['*']
+  release:
+    types: [published]
   pull_request:
   workflow_dispatch:
 
