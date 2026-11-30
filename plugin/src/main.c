@@ -688,7 +688,38 @@ static SceUID g_main_tid = -1;
 		           tid == g_main_tid ? "main" : "other", tid); \
 		return TAI_CONTINUE(int, ref_r##n, a0, a1, a2, a3); \
 	}
-RHOOK(1) RHOOK(2) RHOOK(3) RHOOK(4) RHOOK(5)
+RHOOK(2) RHOOK(3) RHOOK(4) RHOOK(5)
+/* crude backtrace: return addresses into the app's code found in the 4 KB of stack
+ * above (each must follow a BL or BLX reg); the UI thread runs deep, so that's safe */
+#define SEG0_TEXT 0x3f9bb8
+static void rate_backtrace(const char *tag) {
+	unsigned lo = (unsigned)__builtin_frame_address(0), end = lo + 0x1000;
+	char line[400];
+	int n = sceClibSnprintf(line, sizeof(line), "[rate] %s stack:", tag), k = 0;
+	for (unsigned a = (lo + 3) & ~3u; a + 4 <= end && k < 24; a += 4) {
+		unsigned w = *(const unsigned *)a;
+		if (!(w & 1)) continue;
+		unsigned off = (w & ~1u) - (unsigned)g_seg0;
+		if (off < 4 || off >= SEG0_TEXT) continue;
+		const unsigned short *h = (const unsigned short *)(g_seg0 + off);
+		int bl = (h[-2] & 0xF800) == 0xF000 && (h[-1] & 0xC000) == 0xC000;
+		int blx = (h[-1] & 0xFF87) == 0x4780;
+		if (!bl && !blx) continue;
+		n += sceClibSnprintf(line + n, sizeof(line) - n, " +%x", off);
+		k++;
+	}
+	log_printf("%s", line);
+}
+/* 0x295d76: top of the rating chain seen so far (a virtual method, so its caller is unknown) */
+static tai_hook_ref_t ref_r1; static SceUID hk_r1 = -1;
+static int hook_r1(int a0, int a1, int a2, int a3) {
+	unsigned lr = (unsigned)__builtin_return_address(0);
+	log_printf("[rate] L1(%08x, %08x, %08x, %08x) from +%x on thread %08x", a0, a1, a2, a3, lr - (unsigned)g_seg0, sceKernelGetThreadId());
+	rate_backtrace("L1");
+	int r = TAI_CONTINUE(int, ref_r1, a0, a1, a2, a3);
+	log_printf("[rate] L1 -> %d", r);
+	return r;
+}
 /* 0x0be182: sets up cache0:pdl_cache.mp4 and the download */
 static int hook_d_open(int a0, int a1, int a2, int a3) {
 	log_printf("[pdl] download setup entered");
@@ -756,7 +787,7 @@ static void install_diag_hooks(void) {
 	}
 	/* n = bytes to compare: a movw right after the push holds a relocated address */
 	static const struct { unsigned off; int n; unsigned char b[6]; } R[5] = {
-		{0x295cf4, 2, {0x10, 0xb5}}, {0x295d1e, 2, {0x10, 0xb5}},
+		{0x295d76, 6, {0x2d, 0xe9, 0xf0, 0x47, 0x8a, 0xb0}}, {0x295d1e, 2, {0x10, 0xb5}},
 		{0x294afc, 6, {0x2d, 0xe9, 0xf0, 0x43, 0x87, 0xb0}}, {0x2960d0, 6, {0x10, 0xb5, 0x82, 0xb0, 0x04, 0x9c}},
 		{0x2957f0, 6, {0x2d, 0xe9, 0xb0, 0x4f, 0x88, 0xb0}},
 	};
@@ -842,7 +873,7 @@ int module_start(SceSize args, void *argp) {
 
 	load_config();
 	parse_server();
-	log_printf("YTRevive 2.0.5 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
+	log_printf("YTRevive 2.0.6 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
