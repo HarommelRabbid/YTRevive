@@ -25,6 +25,27 @@ typedef struct {
 } vreq;
 static vreq g_vreq[VREQ_SLOTS];
 static int g_core = 1;  /* config core=1 */
+static volatile int g_core_state; /* 0 = not started, 1 = starting, 2 = ready */
+
+/* lazy start (first request the core would handle); returns 1 when ready */
+static int core_ready(void) {
+	if (g_core_state == 2) return 1;
+	if (!__sync_bool_compare_and_swap(&g_core_state, 0, 1)) return 0; /* another thread is starting it: forward this one */
+	int mb = vp_init(g_heap_mb);
+	if (mb < 0) {
+		log_printf("[core] cannot allocate a heap (%08x): sending everything to the server", mb);
+		g_core = 0;
+		return 0;
+	}
+	s_copy(ytc_cfg.server, g_server, sizeof(ytc_cfg.server));
+	ytc_init();
+	int r = vp_start_router();
+	log_printf("[core] in-plugin bridge on: heap %d MB, region %s, router %08x", mb, ytc_cfg.region, r);
+	if (r < 0) { g_core = 0; return 0; }
+	__sync_synchronize();
+	g_core_state = 2;
+	return 1;
+}
 
 static vreq *vreq_get(int id) {
 	unsigned int i = (unsigned int)id - VREQ_BASE;
@@ -81,6 +102,7 @@ static int url_host_redirected(const char *url) {
 static int vreq_create(int method, const char *url) {
 	if (!g_core || !url || !url_host_redirected(url)) return 0;
 	if (!ytc_wants(method_name(method), url)) return 0;
+	if (!core_ready()) return 0;
 	for (int i = 0; i < VREQ_SLOTS; i++) {
 		if (__sync_bool_compare_and_swap(&g_vreq[i].used, 0, 1)) {
 			vreq *v = &g_vreq[i];

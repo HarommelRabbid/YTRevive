@@ -20,7 +20,7 @@
  *   server=http://192.168.1.50:8787
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   region=US     region for feeds and search
- *   hd=1  ryd=1  workers=4  heap_mb=16
+ *   hd=1  ryd=1  workers=4  heap_mb=8
  *   rewrite_callback=1
  *   log=0
  */
@@ -61,7 +61,7 @@ static int g_rewrite_cb = 1;
 static int g_log = 0;
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
-static int g_heap_mb = 16;
+static int g_heap_mb = 8;
 static void maybe_start_selftest(void);
 
 static void log_printf(const char *fmt, ...) {
@@ -463,22 +463,13 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.5.0 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.5.1 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
+	/* The core's heap and router thread are set up on the first request it
+	 * handles, not here: at this point the app hasn't made its own allocations
+	 * yet, and taking memory now can make them fail (1.5.0 crashed at boot). */
 	g_core = g_core_cfg;
-	if (g_core) {
-		int mb = vp_init(g_heap_mb);
-		if (mb < 0) {
-			log_printf("[core] cannot allocate a heap (%08x): sending everything to the server", mb);
-			g_core = 0;
-		} else {
-			s_copy(ytc_cfg.server, g_server, sizeof(ytc_cfg.server));
-			ytc_init();
-			int r = vp_start_router();
-			log_printf("[core] in-plugin bridge on: heap %d MB, region %s, router %08x", mb, ytc_cfg.region, r);
-			if (r < 0) g_core = 0;
-		}
-	}
+	log_printf("[core] %s (heap %d MB on first use)", g_core ? "enabled" : "disabled", g_heap_mb);
 
 	hk_sm_load = taiHookFunctionImport(&ref_sm_load, TAI_MAIN_MODULE, NID_LIB_SCESYSMODULE,
 	                                   NID_sceSysmoduleLoadModule, hook_sysmodule_load);
