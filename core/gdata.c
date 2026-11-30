@@ -37,8 +37,9 @@ static void tag(buf *b, const char *name, const char *text) {
 static const char *uid_of(const char *cid) { return (cid && !strncmp(cid, "UC", 2)) ? cid + 2 : (cid ? cid : ""); }
 
 void gd_media_url(buf *b, const char *vid, int itag) {
-	/* with play=1 the core serves the video itself (the plugin intercepts gdata.youtube.com) */
-	buf_puts(b, ytc_cfg.play ? GDATA : ytc_cfg.server);
+	/* With play=1 the plugin serves the video itself. Not on gdata.youtube.com: the app
+	 * fetches URLs on that host with its API client, not with the player's downloader. */
+	buf_puts(b, ytc_cfg.play ? YTC_MEDIA_ORIGIN : ytc_cfg.server);
 	buf_puts(b, "/vp/"); buf_puts(b, vid); buf_putc(b, '/'); buf_putll(b, itag);
 	buf_puts(b, "?itag="); buf_putll(b, itag); buf_puts(b, "&type=video%2Fmp4%3B");
 }

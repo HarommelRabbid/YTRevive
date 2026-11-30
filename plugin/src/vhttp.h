@@ -97,6 +97,7 @@ static int url_host_redirected(const char *url) {
 	else return 0;
 	int n = 0;
 	while (p[n] && p[n] != '/' && p[n] != ':' && p[n] != '?') n++;
+	if (n == (int)sizeof(YTC_MEDIA_HOST) - 1 && s_ieq_n(p, YTC_MEDIA_HOST, n)) return 1; /* videos (play=1) */
 	return host_is_redirected(p, n);
 }
 
@@ -229,6 +230,7 @@ static int hook_v_ReadData(int id, void *data, unsigned int size) {
 		long long left = v->resp.media_len - v->pos;
 		if (left <= 0) return 0;
 		int want = (long long)size < left ? (int)size : (int)left;
+		if (!v->pos) VLOG(v, "ReadData (first video read)");
 		int n = vp_media_read(v->resp.media, v->resp.media_start + v->pos, (char *)data, want);
 		if (n <= 0) {
 			log_printf("[core] video read failed (%d) at %lld of %lld", n, v->pos, v->resp.media_len);

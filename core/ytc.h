@@ -51,6 +51,11 @@ void ytc_init(void);
 /* ------------------------------------------------------------------ requests */
 typedef struct ytc_media ytc_media;  /* a remuxed video (media.c) */
 
+/* Host of the video URLs the core hands out (play=1). Never resolved: the plugin
+ * answers requests to it itself. */
+#define YTC_MEDIA_HOST "ytrevive.local"
+#define YTC_MEDIA_ORIGIN "http://" YTC_MEDIA_HOST
+
 typedef struct {
 	int handled;        /* 0 = core does not handle this request (forward it) */
 	int status;
