@@ -20,7 +20,7 @@
  *   server=http://192.168.1.50:8787
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   play=1        play videos from the plugin (0 = from the server)
- *   region=US     region for feeds and search
+ *   region=auto   region for feeds and search: auto = the country the app asks for, or a code like US, GB, RO
  *   topics=cars,car review,technology,tech review   signed-out home feed (searches)
  *   hd=1  ryd=1  workers=4  heap_mb=10 (most memory the core may hold at once)
  *   rewrite_callback=1
@@ -62,7 +62,7 @@ static char g_host[128] = "192.168.1.2";
 static unsigned short g_port = 8787;
 static int g_rewrite_cb = 1;
 static int g_log = 0;
-static int g_ssl_extra_kb = 192; /* SceSsl pool on top of the app's (config ssl_extra_kb) */
+static int g_ssl_extra_kb = 128; /* SceSsl pool on top of the app's (config ssl_extra_kb) */
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
 static int g_heap_mb = 10;
@@ -167,6 +167,8 @@ static void load_config(void) {
 					int m = 0;
 					for (char *q = val; *q >= '0' && *q <= '9'; q++) m = m * 10 + (*q - '0');
 					if (m >= 4 && m <= 64) g_heap_mb = m;
+				} else if (s_ieq_n(key, "region", 7) && s_ieq_n(val, "auto", 5)) {
+					ytc_cfg.region[0] = 0;
 				} else if (s_ieq_n(key, "region", 7) && s_len(val) == 2) {
 					ytc_cfg.region[0] = (char)(val[0] & ~0x20); ytc_cfg.region[1] = (char)(val[1] & ~0x20); ytc_cfg.region[2] = 0;
 				}
@@ -608,7 +610,7 @@ static void install_diag_hooks(void) {
 }
 
 /* More TLS connections: the app gives SceSsl a 320 KB pool, which holds about three
- * connections next to its own. A larger pool lets the core fetch a long video's
+ * connections next to its own. 128 KB more lets the core fetch a long video's
  * fragment headers 5 at a time (loading a 40-minute video took ~17 s). */
 static tai_hook_ref_t ref_sslinit;
 static SceUID hk_sslinit = -1;
@@ -617,7 +619,7 @@ static int hook_sceSslInit(SceSize pool) {
 	int r = TAI_CONTINUE(int, ref_sslinit, want);
 	if (r < 0 && want != pool) { log_printf("[ssl] init with %u KB failed (%08x), keeping %u KB", (unsigned)(want >> 10), r, (unsigned)(pool >> 10)); return TAI_CONTINUE(int, ref_sslinit, pool); }
 	log_printf("[ssl] pool %u KB (app asked for %u KB) -> %08x", (unsigned)(want >> 10), (unsigned)(pool >> 10), r);
-	if (r >= 0 && g_ssl_extra_kb >= 160) ytc_cfg.net_conns = 5;
+	if (r >= 0 && g_ssl_extra_kb >= 128) ytc_cfg.net_conns = 5;
 	return r;
 }
 
@@ -678,7 +680,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.7.7 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.7.8 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

@@ -2,7 +2,7 @@
 #include <string.h>
 #include "gdata.h"
 
-ytc_config ytc_cfg = {"", "US", 1, 1, 1, 4, 1, "cars,car review,technology,tech review", 3};
+ytc_config ytc_cfg = {"", "", 1, 1, 1, 4, 1, "cars,car review,technology,tech review", 3};
 
 /* ------------------------------------------------------------------ url helpers */
 typedef struct { char path[512]; char query[1024]; } req_url;
@@ -698,6 +698,17 @@ static void batch(ytc_response *resp, const char *body) {
 	vlist_free(&l);
 }
 
+/* Frees the list, comment and metadata caches. Called before a video is remuxed:
+ * after a video plays, the app keeps most of the memory, and a second build (e.g.
+ * coming back from the comments) failed half-way with the caches still held. */
+void ytc_purge_caches(void) {
+	for (int i = 0; i < PAGERS; i++)
+		if (g_pagers[i]) { vlist_free(&g_pagers[i]->items); ytc_free(g_pagers[i]->token); ytc_free(g_pagers[i]); g_pagers[i] = 0; }
+	for (int i = 0; i < 3; i++) clist_clear(&g_comments[i]);
+	meta_clear();
+}
+
+char g_app_region[3];
 /* ------------------------------------------------------------------ dispatcher */
 static int seg(const char *path, int idx, char *out, int max) { /* idx-th path segment */
 	const char *p = path;
@@ -729,6 +740,11 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 	parse_url(url, &u);
 	int get = !strcmp(method, "GET");
 	char s[8][128]; /* path segments (runs on the app's threads too: keep the stack small) */
+	if (!dry) { /* region=auto: follow the country the app asks for (its restriction= parameter) */
+		char r[8];
+		qget(u.query, "restriction", r, sizeof(r));
+		if (strlen(r) == 2) { ytc_lock(); g_app_region[0] = r[0] & ~0x20; g_app_region[1] = r[1] & ~0x20; g_app_region[2] = 0; ytc_unlock(); }
+	}
 	for (int i = 0; i < 8; i++) seg(u.path, i, s[i], sizeof(s[i]));
 
 	if (!strcmp(u.path, "/youtube/accounts/registerDevice")) {

@@ -239,7 +239,15 @@ static cJSON *it_call_ex(int client, const char *endpoint, const char *body_inne
 		buf_puts(&body, "\"clientName\":\"WEB\",\"clientVersion\":\"2.20251120.01.00\"");
 	}
 	buf_puts(&body, ",\"hl\":\"en\",\"gl\":\"");
-	buf_puts(&body, ytc_cfg.region[0] ? ytc_cfg.region : "US");
+	{
+		extern char g_app_region[3];
+		char gl[3] = "US";
+		ytc_lock();
+		if (ytc_cfg.region[0]) memcpy(gl, ytc_cfg.region, 3);
+		else if (g_app_region[0]) memcpy(gl, g_app_region, 3);
+		ytc_unlock();
+		buf_puts(&body, gl);
+	}
 	buf_puts(&body, "\"");
 	ytc_lock();
 	if (g_visitor[0]) { buf_puts(&body, ",\"visitorData\":"); json_escape(&body, g_visitor); }
@@ -553,6 +561,12 @@ int resolve_channel(const char *user, char out[25]) {
 static ytc_video g_meta[META_SLOTS];
 static long long g_meta_ts[META_SLOTS];
 static int g_meta_next;
+
+void meta_clear(void) {
+	ytc_lock();
+	for (int i = 0; i < META_SLOTS; i++) { video_free(&g_meta[i]); memset(&g_meta[i], 0, sizeof(g_meta[i])); g_meta_ts[i] = 0; }
+	ytc_unlock();
+}
 
 static int meta_find(const char *id) {
 	for (int i = 0; i < META_SLOTS; i++)

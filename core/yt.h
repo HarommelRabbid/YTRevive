@@ -56,6 +56,8 @@ void remember_name(const char *name, const char *cid);
 
 /* media.c: remuxed videos (ytc_media is declared in ytc.h) */
 void media_init(void);
+void meta_clear(void);
+void ytc_purge_caches(void); /* api.c: lists, comments, metadata (before a video build) */
 ytc_media *media_get(const char *video_id, int hd); /* builds or reuses; NULL if not playable */
 void media_release(ytc_media *m);
 long long media_size(ytc_media *m);

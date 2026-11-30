@@ -21,8 +21,8 @@ core=1
 #     combined into one MP4 on the fly; 360p = itag 134, 720p = itag 136, audio = itag 140)
 # 0 = videos come from the server, like 1.5
 play=1
-# Region for the home feeds and search (two letters, e.g. US, GB, DE, JP)
-region=US
+# Region for feeds and search: auto (the country the app asks for), or a code like US, GB, RO
+region=auto
 # Offer 720p (HD) streams
 hd=1
 # Likes/dislikes from Return YouTube Dislike
@@ -33,9 +33,9 @@ workers=4
 # Signed-out home feed: comma-separated searches (this week's most viewed videos for each)
 topics=cars,car review,technology,tech review
 
-# Extra SceSsl memory in KB (0 = keep the app's 320 KB). 192 lets the plugin use
+# Extra SceSsl memory in KB (0 = keep the app's 320 KB). 128 lets the plugin use
 # 5 connections, which roughly halves the wait before a long video starts.
-ssl_extra_kb=192
+ssl_extra_kb=128
 # Most memory the built-in bridge may use at once, in MB
 heap_mb=10
 # (1.7.1+) The plugin takes memory as it needs it and gives it back right away, because the

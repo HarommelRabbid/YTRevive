@@ -657,6 +657,12 @@ ytc_media *media_get(const char *id, int hd) {
 		if (g_media[i] && !strcmp(g_media[i]->key, key) && ytc_now() - g_media[i]->built < 4 * 3600) { m = g_media[i]; m->refs++; break; }
 	ytc_unlock();
 	if (!m) {
+		/* make room first: drop the previous video if nothing plays it, and the caches */
+		ytc_lock();
+		for (int i = 0; i < MEDIA_CACHE; i++)
+			if (g_media[i] && g_media[i]->refs == 1) { ytc_media *old = g_media[i]; g_media[i] = 0; old->evicted = 1; old->refs = 0; ytc_unlock(); media_free(old); ytc_lock(); }
+		ytc_unlock();
+		ytc_purge_caches();
 #ifdef YTC_HOST_TEST
 		/* host tests: YTC_TEST_MEDIA="video_url vidx_end audio_url aidx_end" replaces YouTube */
 		const char *tm = getenv("YTC_TEST_MEDIA");
