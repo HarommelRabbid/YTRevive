@@ -843,7 +843,11 @@ static void collect_channel(const cJSON *o, void *ctx) {
 		if (t && strstr(t, "subscriber")) c->subscribers = parse_count(t);
 		ytc_free(t);
 	}
-	const cJSON *th = jfind(o, "thumbnails");
+	/* the channel's own picture: thumbnail.thumbnails (WEB), the tile header (TV); a
+	 * depth-first search for any "thumbnails" could pick a badge or a video instead */
+	const cJSON *th = J(J(o, "thumbnail"), "thumbnails");
+	if (!th) th = J(J(J(J(o, "header"), "tileHeaderRenderer"), "thumbnail"), "thumbnails");
+	if (!th) th = jfind(o, "thumbnails");
 	buf a; buf_init(&a);
 	avatar_url(jstr(cJSON_GetArrayItem(th, cJSON_GetArraySize(th) - 1), "url"), &a);
 	c->avatar = buf_take(&a);
@@ -989,6 +993,7 @@ static void rate_video(ytc_response *resp, const char *vid, const char *body) {
 	buf_free(&x);
 }
 
+static int account_cid(char out[25]);
 static void subscribe(ytc_response *resp, const char *body, const char *unsub_id) {
 	if (!g_tok) { need_auth(resp); return; }
 	char who[64], cid[25];
@@ -997,6 +1002,10 @@ static void subscribe(ytc_response *resp, const char *body, const char *unsub_id
 		resp_error(resp, 400, "InvalidEntryException", "unknown channel"); return;
 	}
 	if (!resolve_channel(who, cid)) { resp_error(resp, 400, "InvalidEntryException", "unknown channel"); return; }
+	char me[25];
+	if (!unsub_id && account_cid(me) && !strcmp(me, cid)) { /* YouTube ignores it, the app showed "subscribed" until a restart */
+		resp_error(resp, 400, "InvalidEntryException", "You can't subscribe to your own channel"); return;
+	}
 	buf b; buf_init(&b);
 	buf_puts(&b, "\"channelIds\":[\""); buf_puts(&b, cid); buf_puts(&b, "\"]");
 	int st = 0;
@@ -1107,21 +1116,30 @@ static void post_comment(ytc_response *resp, const char *vid, const char *body) 
 	char *ctok = t.tok ? ytc_strdup(t.tok) : 0;
 	cJSON_Delete(r);
 	char *params = 0;
-	if (ctok) {
+	int client = CLIENT_WEB;
+	/* the sign-in is the TV client's: WEB may refuse its token (HTTP 400), so TV too */
+	for (int c = 0; c < 2 && !params; c++) {
+		client = c ? CLIENT_TV : CLIENT_WEB;
 		buf b; buf_init(&b);
-		buf_puts(&b, "\"continuation\":"); json_escape(&b, ctok);
-		r = it_call(CLIENT_WEB, "next", b.p, g_tok, 0);
+		if (ctok && !c) { buf_puts(&b, "\"continuation\":"); json_escape(&b, ctok); }
+		else { buf_puts(&b, "\"videoId\":"); json_escape(&b, vid); }
+		int st = 0;
+		r = it_call(client, "next", b.p, g_tok, &st);
 		buf_free(&b);
 		const char *cp = jstr(jfind(r, "createCommentEndpoint"), "createCommentParams");
 		if (cp) params = ytc_strdup(cp);
+		buf m; buf_init(&m);
+		buf_puts(&m, "[core] comment form via "); buf_puts(&m, c ? "TV" : "WEB"); buf_puts(&m, ": HTTP "); buf_putll(&m, st);
+		buf_puts(&m, params ? ", found" : ", none"); ytc_log(m.p); buf_free(&m);
 		cJSON_Delete(r);
 	}
 	ytc_free(ctok);
-	if (!params) { ytc_free(msg); resp_error(resp, 403, "ServiceForbiddenException", "Commenting is not available for this account or video"); return; }
+	if (!params) { ytc_free(msg); resp_error(resp, 403, "ServiceForbiddenException", "Commenting is not available with this sign-in (YouTube's TV sign-in) or for this video"); return; }
 	buf b; buf_init(&b);
 	buf_puts(&b, "\"commentText\":"); json_escape(&b, msg); buf_puts(&b, ",\"createCommentParams\":"); json_escape(&b, params);
 	int st = 0;
-	r = it_call(CLIENT_WEB, "comment/create_comment", b.p, g_tok, &st);
+	r = it_call(client, "comment/create_comment", b.p, g_tok, &st);
+	{ buf m; buf_init(&m); buf_puts(&m, "[core] create_comment: HTTP "); buf_putll(&m, st); ytc_log(m.p); buf_free(&m); }
 	buf_free(&b);
 	ytc_free(params);
 	cJSON_Delete(r);
@@ -1191,6 +1209,158 @@ static void avatar_proxy(ytc_response *resp, const char *path) {
 	resp->content_type = "image/jpeg";
 	resp->body = out;
 	resp->body_len = n;
+}
+
+/* ------------------------------------------------------------------ own playlists */
+static void collect_playlist_tile(const cJSON *t, void *ctx) { /* TV library tiles */
+	plist *l = (plist *)ctx;
+	const char *ct = jstr(t, "contentType");
+	const char *id = jstr(t, "contentId");
+	if (!ct || strcmp(ct, "TILE_CONTENT_TYPE_PLAYLIST") || !id) return;
+	for (int i = 0; i < l->n; i++) if (l->p[i].id && !strcmp(l->p[i].id, id)) return;
+	if (l->n == l->cap) {
+		int nc = l->cap ? l->cap * 2 : 16;
+		gd_playlist *n = (gd_playlist *)ytc_realloc(l->p, nc * sizeof(gd_playlist));
+		if (!n) return;
+		l->p = n; l->cap = nc;
+	}
+	gd_playlist *p = &l->p[l->n++];
+	memset(p, 0, sizeof(*p));
+	p->id = ytc_strdup(id);
+	p->title = jtext(J(J(J(t, "metadata"), "tileMetadataRenderer"), "title"));
+	const cJSON *vid = jfind(J(t, "onSelectCommand"), "videoId");
+	if (cJSON_IsString(vid) && strlen(vid->valuestring) == 11) strcpy(p->thumb_video, vid->valuestring);
+	char *cnt = jtext(jfind(J(t, "header"), "thumbnailOverlayTimeStatusRenderer"));
+	if (cnt) { p->count = parse_count(cnt); ytc_free(cnt); }
+}
+
+static void my_playlists(ytc_response *resp, const req_url *u) {
+	if (!g_tok) { need_auth(resp); return; }
+	char cid[25] = "";
+	account_cid(cid);
+	plist l = {0, 0, 0};
+	static const char *const ids[] = {"FEplaylist_aggregation", "FElibrary"};
+	for (int i = 0; i < 2 && !l.n; i++) {
+		buf b; buf_init(&b);
+		buf_puts(&b, "\"browseId\":\""); buf_puts(&b, ids[i]); buf_putc(&b, '"');
+		int st = 0;
+		cJSON *r = it_call(CLIENT_TV, "browse", b.p, g_tok, &st);
+		buf_free(&b);
+		jfind_all(r, "tileRenderer", collect_playlist_tile, &l);
+		jfind_all(r, "lockupViewModel", collect_playlist, &l);
+		cJSON_Delete(r);
+		buf m; buf_init(&m);
+		buf_puts(&m, "[core] playlists via "); buf_puts(&m, ids[i]); buf_puts(&m, ": HTTP "); buf_putll(&m, st);
+		buf_puts(&m, ", "); buf_putll(&m, l.n); ytc_log(m.p); buf_free(&m);
+	}
+	/* drop the automatic lists (Liked videos, Watch later): they have their own pages */
+	int k = 0;
+	for (int i = 0; i < l.n; i++) {
+		if (l.p[i].id && (!strcmp(l.p[i].id, "LL") || !strcmp(l.p[i].id, "WL") || !strncmp(l.p[i].id, "VLLL", 4) || !strncmp(l.p[i].id, "VLWL", 4)))
+			{ ytc_free(l.p[i].id); ytc_free(l.p[i].title); continue; }
+		if (l.p[i].id && !strncmp(l.p[i].id, "VL", 2)) memmove(l.p[i].id, l.p[i].id + 2, strlen(l.p[i].id) - 1);
+		l.p[k++] = l.p[i];
+	}
+	l.n = k;
+	if (!l.n && cid[0]) { ytc_free(l.p); playlists_feed(resp, u, cid); return; }
+	int start, per;
+	paging(u->query, &start, &per);
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	gd_feed_begin(&b, "Playlists", "tag:youtube.com,2008:user:default:playlists", "playlistLink", u->path, q.p, start, per, l.n, l.n > start - 1 + per);
+	for (int i = start - 1; i < l.n && i < start - 1 + per; i++) { strcpy(l.p[i].channel_id, cid); gd_playlist_entry(&b, &l.p[i]); }
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	for (int i = 0; i < l.n; i++) { ytc_free(l.p[i].id); ytc_free(l.p[i].title); }
+	ytc_free(l.p);
+	buf_free(&q);
+}
+
+static void drop_playlist_pagers(void) {
+	for (int i = 0; i < PAGERS; i++)
+		if (g_pagers[i] && g_pagers[i]->kind == PG_PLAYLIST)
+			{ vlist_free(&g_pagers[i]->items); ytc_free(g_pagers[i]->token); ytc_free(g_pagers[i]); g_pagers[i] = 0; }
+}
+
+/* POST users/default/playlists: <entry><title>..</title><summary>..</summary>[<yt:private/>]</entry> */
+static void create_playlist(ytc_response *resp, const char *body) {
+	if (!g_tok) { need_auth(resp); return; }
+	char title[160], desc[400];
+	xml_value(body, "<title", title, sizeof(title));
+	xml_value(body, "<summary", desc, sizeof(desc));
+	if (!title[0]) { resp_error(resp, 400, "InvalidEntryException", "missing title"); return; }
+	int priv = body && strstr(body, "yt:private");
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"title\":"); json_escape(&b, title);
+	if (desc[0]) { buf_puts(&b, ",\"description\":"); json_escape(&b, desc); }
+	buf_puts(&b, ",\"privacyStatus\":\""); buf_puts(&b, priv ? "PRIVATE" : "PUBLIC"); buf_putc(&b, '"');
+	int st = 0;
+	cJSON *r = it_call(CLIENT_TV, "playlist/create", b.p, g_tok, &st);
+	if (st != 200) { cJSON_Delete(r); r = it_call(CLIENT_WEB, "playlist/create", b.p, g_tok, &st); }
+	buf_free(&b);
+	const char *id = jstr(r, "playlistId");
+	{ buf m; buf_init(&m); buf_puts(&m, "[core] playlist/create: HTTP "); buf_putll(&m, st); buf_puts(&m, id ? " ok" : " no id"); ytc_log(m.p); buf_free(&m); }
+	if (st == 401) { cJSON_Delete(r); need_auth(resp); return; }
+	if (!id) { cJSON_Delete(r); resp_error(resp, 403, "ServiceForbiddenException", "YouTube refused to create the playlist"); return; }
+	gd_playlist p;
+	memset(&p, 0, sizeof(p));
+	p.id = ytc_strdup(id);
+	p.title = ytc_strdup(title);
+	account_cid(p.channel_id);
+	cJSON_Delete(r);
+	buf x; buf_init(&x);
+	gd_playlist_entry(&x, &p);
+	buf y; buf_init(&y);
+	buf_puts(&y, "<?xml version='1.0' encoding='UTF-8'?><entry "); buf_puts(&y, GD_NS); buf_putc(&y, '>');
+	buf_puts(&y, x.p + 7);
+	resp_xml(resp, 201, &y);
+	buf_free(&x);
+	ytc_free(p.id); ytc_free(p.title);
+}
+
+static void delete_playlist(ytc_response *resp, const char *plid) {
+	if (!g_tok) { need_auth(resp); return; }
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"playlistId\":"); json_escape(&b, plid);
+	int st = 0;
+	cJSON *r = it_call(CLIENT_TV, "playlist/delete", b.p, g_tok, &st);
+	cJSON_Delete(r);
+	buf_free(&b);
+	if (st == 401) { need_auth(resp); return; }
+	drop_playlist_pagers();
+	simple_ok(resp, 200, "<ok/>");
+}
+
+/* POST /feeds/api/playlists/ID (add a video), DELETE /feeds/api/playlists/ID/ENTRY (remove) */
+static void playlist_edit(ytc_response *resp, const char *plid, const char *body, const char *remove_entry) {
+	if (!g_tok) { need_auth(resp); return; }
+	char vid[64];
+	if (remove_entry) { strncpy(vid, remove_entry, sizeof(vid) - 1); vid[sizeof(vid) - 1] = 0; }
+	else if (!xml_value(body, "<id", vid, sizeof(vid)) && !xml_value(body, "<yt:videoid", vid, sizeof(vid))) {
+		resp_error(resp, 400, "InvalidEntryException", "missing video id"); return;
+	}
+	int vl = (int)strlen(vid);
+	if (vl > 11) memmove(vid, vid + vl - 11, 12);
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"playlistId\":"); json_escape(&b, plid); buf_puts(&b, ",\"actions\":[{");
+	if (remove_entry) buf_puts(&b, "\"action\":\"ACTION_REMOVE_VIDEO_BY_VIDEO_ID\",\"removedVideoId\":\"");
+	else buf_puts(&b, "\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":\"");
+	buf_puts(&b, vid); buf_puts(&b, "\"}]");
+	int st = 0;
+	cJSON *r = it_call(CLIENT_TV, "browse/edit_playlist", b.p, g_tok, &st);
+	cJSON_Delete(r);
+	buf_free(&b);
+	if (st == 401) { need_auth(resp); return; }
+	drop_playlist_pagers();
+	if (remove_entry) { simple_ok(resp, 200, "<ok/>"); return; }
+	ytc_video v;
+	meta_get(vid, &v);
+	buf x; buf_init(&x);
+	buf_puts(&x, "<?xml version='1.0' encoding='UTF-8'?>");
+	gd_video_entry(&x, &v, 1, 0, 0);
+	resp_xml(resp, 201, &x);
+	video_free(&v);
 }
 
 char g_app_region[3];
@@ -1308,6 +1478,8 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		if (strlen(s[3]) == 11 && !strcmp(s[4], "complaints") && !strcmp(method, "POST")) { if (!dry) complaint(resp); return 1; }
 		return 0; /* complaints, posting comments -> forwarded */
 	}
+	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && !strcmp(method, "POST")) { if (!dry) playlist_edit(resp, s[3], body, 0); return 1; }
+	if (!strcmp(s[2], "playlists") && s[3][0] && s[4][0] && !strcmp(method, "DELETE")) { if (!dry) playlist_edit(resp, s[3], body, s[4]); return 1; }
 	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && get) {
 		if (dry) return 1;
 		char key[256] = "playlist:"; strncat(key, s[3], 200);
@@ -1346,7 +1518,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			char cid[25];
 			if (!g_tok) { need_auth(resp); return 1; }
 			if (!account_cid(cid)) { empty_feed(resp, &u, f[0] == 'p' ? "playlistLink" : "video"); return 1; }
-			if (f[0] == 'p') playlists_feed(resp, &u, cid);
+			if (f[0] == 'p') my_playlists(resp, &u);
 			else {
 				char key[64] = "uploads:"; strcat(key, cid);
 				render_page(resp, &u, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
@@ -1354,6 +1526,8 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			return 1;
 		}
 		if (get && !strcmp(f, "events") && !s[5][0]) { if (!dry) empty_feed(resp, &u, "video"); return 1; }
+		if (!strcmp(f, "playlists") && !strcmp(method, "POST") && !s[5][0]) { if (!dry) create_playlist(resp, body); return 1; }
+		if (!strcmp(f, "playlists") && !strcmp(method, "DELETE") && s[5][0]) { if (!dry) delete_playlist(resp, s[5]); return 1; }
 		return 0;
 	}
 	if (!strcmp(s[2], "users") && s[3][0] && strcmp(s[3], "default") && get &&

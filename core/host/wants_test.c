@@ -19,7 +19,7 @@ int main(void) {
 		{"GET", "http://gdata.youtube.com/feeds/api/users/nxstalga/uploads?v=2", 1},
 		{"GET", "http://gdata.youtube.com/feeds/api/users/nxstalga/favorites?v=2", 0},
 		{"GET", "http://gdata.youtube.com/feeds/api/playlists/PLabc?v=2", 1},
-		{"POST", "http://gdata.youtube.com/feeds/api/playlists/PLabc", 0},
+		{"POST", "http://gdata.youtube.com/feeds/api/playlists/PLabc", 1},
 		{"GET", "http://gdata.youtube.com/schemas/2007/categories.cat", 1},
 		{"GET", "http://gdata.youtube.com/vp/WbcJkNL7GyU/22", 1}, /* old video URLs still answered */
 		{"GET", "http://192.168.1.2:8787/o/oauth2/auth", 0},
