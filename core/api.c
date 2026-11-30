@@ -1010,6 +1010,8 @@ static char current_rating(const char *vid) { /* 'L', 'D', 'N' (none) or 0 (unkn
 	return c;
 }
 
+volatile int ytc_rate_cleared;
+
 static void rate_video(ytc_response *resp, const char *vid, const char *body) {
 	if (!g_tok) { need_auth(resp); return; }
 	const char *v = body ? strstr(body, "value=") : 0;
@@ -1018,6 +1020,7 @@ static void rate_video(ytc_response *resp, const char *vid, const char *body) {
 	else if (v && (strstr(v, "none") == v + 7 || strstr(v, "indifferent") == v + 7)) want = 'N';
 	char cur = want == 'N' ? 0 : current_rating(vid);
 	char set = (cur == want) ? 'N' : want; /* the same button again: remove the rating */
+	ytc_rate_cleared = set == 'N'; /* the plugin puts the app's buttons back */
 	const char *ep = set == 'L' ? "like/like" : set == 'D' ? "like/dislike" : "like/removelike";
 	{ buf m; buf_init(&m); buf_puts(&m, "[core] rating "); buf_puts(&m, vid); buf_puts(&m, ": now ");
 	  buf_putc(&m, cur ? cur : '?'); buf_puts(&m, ", tapped "); buf_putc(&m, want); buf_puts(&m, " -> "); buf_puts(&m, ep); ytc_log(m.p); buf_free(&m); }

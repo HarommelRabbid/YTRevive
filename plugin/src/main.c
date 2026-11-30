@@ -656,70 +656,6 @@ static int hook_d_done(unsigned char *player, unsigned char *job, int status) {
 	log_printf("[pdl] -> player state %d, code %08x (ret %d)", *(int *)(player + 0x54), *(unsigned *)(player + 0x58), r);
 	return r;
 }
-/* Rating (to find the code that lights the Like/Dislike buttons):
- *   0x2947b0  rating API (vtable method): who calls it (LR) and with what
- *   0x294fa8  rating job: r2 = like (non-zero) / dislike (0) */
-static tai_hook_ref_t ref_d_rapi, ref_d_rjob;
-static SceUID hk_d_rapi = -1, hk_d_rjob = -1;
-static const unsigned char *g_seg0;
-static int hook_d_rapi(int a0, int a1, int a2, int a3) {
-	unsigned lr = (unsigned)__builtin_return_address(0);
-	log_printf("[rate] api(%08x, %08x, %08x, %08x) from +%x", a0, a1, a2, a3, lr - (unsigned)g_seg0);
-	int r = TAI_CONTINUE(int, ref_d_rapi, a0, a1, a2, a3);
-	log_printf("[rate] api -> %d", r);
-	return r;
-}
-static int hook_d_rjob(int a0, int a1, int a2, int a3) {
-	unsigned lr = (unsigned)__builtin_return_address(0);
-	log_printf("[rate] job value %08x from +%x", a2, lr - (unsigned)g_seg0);
-	int r = TAI_CONTINUE(int, ref_d_rjob, a0, a1, a2, a3);
-	log_printf("[rate] job -> %d", r);
-	return r;
-}
-/* one layer up: who creates / runs the rating jobs, and on which thread (the app's
- * main thread is the UI) */
-static SceUID g_main_tid = -1;
-#define RHOOK(n) \
-	static tai_hook_ref_t ref_r##n; static SceUID hk_r##n = -1; \
-	static int hook_r##n(int a0, int a1, int a2, int a3) { \
-		unsigned lr = (unsigned)__builtin_return_address(0); \
-		SceUID tid = sceKernelGetThreadId(); \
-		log_printf("[rate] L%d(%08x, %08x, %08x, %08x) from +%x on %s thread %08x", n, a0, a1, a2, a3, lr - (unsigned)g_seg0, \
-		           tid == g_main_tid ? "main" : "other", tid); \
-		return TAI_CONTINUE(int, ref_r##n, a0, a1, a2, a3); \
-	}
-RHOOK(2) RHOOK(3) RHOOK(4) RHOOK(5)
-/* crude backtrace: return addresses into the app's code found in the 4 KB of stack
- * above (each must follow a BL or BLX reg); the UI thread runs deep, so that's safe */
-#define SEG0_TEXT 0x3f9bb8
-static void rate_backtrace(const char *tag) {
-	unsigned lo = (unsigned)__builtin_frame_address(0), end = lo + 0x1000;
-	char line[400];
-	int n = sceClibSnprintf(line, sizeof(line), "[rate] %s stack:", tag), k = 0;
-	for (unsigned a = (lo + 3) & ~3u; a + 4 <= end && k < 24; a += 4) {
-		unsigned w = *(const unsigned *)a;
-		if (!(w & 1)) continue;
-		unsigned off = (w & ~1u) - (unsigned)g_seg0;
-		if (off < 4 || off >= SEG0_TEXT) continue;
-		const unsigned short *h = (const unsigned short *)(g_seg0 + off);
-		int bl = (h[-2] & 0xF800) == 0xF000 && (h[-1] & 0xC000) == 0xC000;
-		int blx = (h[-1] & 0xFF87) == 0x4780;
-		if (!bl && !blx) continue;
-		n += sceClibSnprintf(line + n, sizeof(line) - n, " +%x", off);
-		k++;
-	}
-	log_printf("%s", line);
-}
-/* 0x295d76: top of the rating chain seen so far (a virtual method, so its caller is unknown) */
-static tai_hook_ref_t ref_r1; static SceUID hk_r1 = -1;
-static int hook_r1(int a0, int a1, int a2, int a3) {
-	unsigned lr = (unsigned)__builtin_return_address(0);
-	log_printf("[rate] L1(%08x, %08x, %08x, %08x) from +%x on thread %08x", a0, a1, a2, a3, lr - (unsigned)g_seg0, sceKernelGetThreadId());
-	rate_backtrace("L1");
-	int r = TAI_CONTINUE(int, ref_r1, a0, a1, a2, a3);
-	log_printf("[rate] L1 -> %d", r);
-	return r;
-}
 /* 0x0be182: sets up cache0:pdl_cache.mp4 and the download */
 static int hook_d_open(int a0, int a1, int a2, int a3) {
 	log_printf("[pdl] download setup entered");
@@ -777,29 +713,56 @@ static void install_diag_hooks(void) {
 	hk_d_done = taiHookFunctionOffset(&ref_d_done, info.modid, 0, 0x0c2e62, 1, hook_d_done);
 	hk_d_open = taiHookFunctionOffset(&ref_d_open, info.modid, 0, 0x0be182, 1, hook_d_open);
 	log_printf("[pdl] diagnostic hooks: %08x %08x %08x %08x %08x", hk_d_check, hk_d_info, hk_d_state, hk_d_done, hk_d_open);
-	g_seg0 = seg0;
-	static const unsigned char rapi[6] = {0x2d, 0xe9, 0xf0, 0x43, 0x83, 0xb0}, rjob[6] = {0x2d, 0xe9, 0xf0, 0x41, 0x8e, 0xb0};
-	int ok = 1;
-	for (int k = 0; k < 6; k++) ok &= seg0[0x2947b0 + k] == rapi[k] && seg0[0x294fa8 + k] == rjob[k];
-	if (ok) {
-		hk_d_rapi = taiHookFunctionOffset(&ref_d_rapi, info.modid, 0, 0x2947b0, 1, hook_d_rapi);
-		hk_d_rjob = taiHookFunctionOffset(&ref_d_rjob, info.modid, 0, 0x294fa8, 1, hook_d_rjob);
+}
+
+/* ------------------------------------------------------------------ */
+/* Like/Dislike buttons (2.30 patch eboot). When a rating job succeeds, the app tells */
+/* the video player plugin to light a button: 0x8202 (Like, plugin method 0x2c) or     */
+/* 0x8224 (Dislike, 0x30). On failure it calls 0x8246 (0x34), which puts the buttons   */
+/* back. The app has no "remove rating", so when the core removed one (the same button */
+/* tapped again), 0x8246 runs in place of the Like/Dislike one.                        */
+/* ------------------------------------------------------------------ */
+static tai_hook_ref_t ref_lit_like, ref_lit_dislike;
+static SceUID hk_lit_like = -1, hk_lit_dislike = -1;
+static void (*g_rate_reset)(void);
+static int rate_unlit(void) {
+	if (!ytc_rate_cleared || !g_rate_reset) return 0;
+	ytc_rate_cleared = 0;
+	log_printf("[rate] rating removed: buttons back to normal");
+	g_rate_reset();
+	return 1;
+}
+static int hook_lit_like(void *a0) {
+	if (rate_unlit()) return 0;
+	return TAI_CONTINUE(int, ref_lit_like, a0);
+}
+static int hook_lit_dislike(void *a0) {
+	if (rate_unlit()) return 0;
+	return TAI_CONTINUE(int, ref_lit_dislike, a0);
+}
+static void install_rate_hooks(void) {
+	tai_module_info_t info;
+	info.size = sizeof(info);
+	if (taiGetModuleInfo(TAI_MAIN_MODULE, &info) < 0) return;
+	SceKernelModuleInfo mi;
+	sceClibMemset(&mi, 0, sizeof(mi));
+	mi.size = sizeof(mi);
+	if (sceKernelGetModuleInfo(info.modid, &mi) < 0 || !mi.segments[0].vaddr) return;
+	const unsigned char *seg0 = (const unsigned char *)mi.segments[0].vaddr;
+	/* push {r4, lr} at each start; "ldr r0, [r0, #0x2c/0x30/0x34]; blx r0" at +0x1c
+	 * (the movw/movt in between hold a relocated address) */
+	static const struct { unsigned off; unsigned char m; } F[3] = { {0x8202, 0xc0}, {0x8224, 0x00}, {0x8246, 0x40} };
+	for (int i = 0; i < 3; i++) {
+		const unsigned char *f = seg0 + F[i].off;
+		if (f[0] != 0x10 || f[1] != 0xb5 || f[0x1c] != F[i].m || f[0x1d] != (i == 0 ? 0x6a : 0x6b) || f[0x1e] != 0x80 || f[0x1f] != 0x47) {
+			log_printf("[rate] not the 2.30 patch build: Like/Dislike buttons left as they are");
+			return;
+		}
 	}
-	/* n = bytes to compare: a movw right after the push holds a relocated address */
-	static const struct { unsigned off; int n; unsigned char b[6]; } R[5] = {
-		{0x295d76, 6, {0x2d, 0xe9, 0xf0, 0x47, 0x8a, 0xb0}}, {0x295d1e, 2, {0x10, 0xb5}},
-		{0x294afc, 6, {0x2d, 0xe9, 0xf0, 0x43, 0x87, 0xb0}}, {0x2960d0, 6, {0x10, 0xb5, 0x82, 0xb0, 0x04, 0x9c}},
-		{0x2957f0, 6, {0x2d, 0xe9, 0xb0, 0x4f, 0x88, 0xb0}},
-	};
-	for (int i = 0; i < 5; i++) for (int k = 0; k < R[i].n; k++) ok &= seg0[R[i].off + k] == R[i].b[k];
-	if (ok) {
-		hk_r1 = taiHookFunctionOffset(&ref_r1, info.modid, 0, R[0].off, 1, hook_r1);
-		hk_r2 = taiHookFunctionOffset(&ref_r2, info.modid, 0, R[1].off, 1, hook_r2);
-		hk_r3 = taiHookFunctionOffset(&ref_r3, info.modid, 0, R[2].off, 1, hook_r3);
-		hk_r4 = taiHookFunctionOffset(&ref_r4, info.modid, 0, R[3].off, 1, hook_r4);
-		hk_r5 = taiHookFunctionOffset(&ref_r5, info.modid, 0, R[4].off, 1, hook_r5);
-	}
-	log_printf("[rate] diagnostic hooks: %08x %08x | %08x %08x %08x %08x %08x", hk_d_rapi, hk_d_rjob, hk_r1, hk_r2, hk_r3, hk_r4, hk_r5);
+	g_rate_reset = (void (*)(void))(seg0 + 0x8246 + 1);
+	hk_lit_like = taiHookFunctionOffset(&ref_lit_like, info.modid, 0, 0x8202, 1, hook_lit_like);
+	hk_lit_dislike = taiHookFunctionOffset(&ref_lit_dislike, info.modid, 0, 0x8224, 1, hook_lit_dislike);
+	log_printf("[rate] button hooks: %08x %08x", hk_lit_like, hk_lit_dislike);
 }
 
 /* More TLS connections: the app gives SceSsl a 320 KB pool, which holds about three
@@ -863,7 +826,6 @@ static int hook_sysmodule_unload(unsigned short id) {
 void _start() __attribute__((weak, alias("module_start")));
 
 int module_start(SceSize args, void *argp) {
-	g_main_tid = sceKernelGetThreadId();
 	(void)args; (void)argp;
 
 	tai_module_info_t info;
@@ -873,12 +835,13 @@ int module_start(SceSize args, void *argp) {
 
 	load_config();
 	parse_server();
-	log_printf("YTRevive 2.0.6 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
+	log_printf("YTRevive 2.0.7 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
 	 * yet, and taking memory now can make them fail (1.5.0 crashed at boot). */
 	if (g_log) { dump_http_imports(); install_diag_hooks(); }
+	install_rate_hooks();
 	g_core = g_core_cfg;
 	log_printf("[core] %s (heap %d MB on first use)", g_core ? "enabled" : "disabled", g_heap_mb);
 
@@ -907,13 +870,8 @@ int module_stop(SceSize args, void *argp) {
 	if (hk_d_state >= 0) taiHookRelease(hk_d_state, ref_d_state);
 	if (hk_d_done >= 0) taiHookRelease(hk_d_done, ref_d_done);
 	if (hk_d_open >= 0) taiHookRelease(hk_d_open, ref_d_open);
-	if (hk_d_rapi >= 0) taiHookRelease(hk_d_rapi, ref_d_rapi);
-	if (hk_d_rjob >= 0) taiHookRelease(hk_d_rjob, ref_d_rjob);
-	if (hk_r1 >= 0) taiHookRelease(hk_r1, ref_r1);
-	if (hk_r2 >= 0) taiHookRelease(hk_r2, ref_r2);
-	if (hk_r3 >= 0) taiHookRelease(hk_r3, ref_r3);
-	if (hk_r4 >= 0) taiHookRelease(hk_r4, ref_r4);
-	if (hk_r5 >= 0) taiHookRelease(hk_r5, ref_r5);
+	if (hk_lit_like >= 0) taiHookRelease(hk_lit_like, ref_lit_like);
+	if (hk_lit_dislike >= 0) taiHookRelease(hk_lit_dislike, ref_lit_dislike);
 	(void)args; (void)argp;
 	release_http_hooks();
 	release_cache_hooks();

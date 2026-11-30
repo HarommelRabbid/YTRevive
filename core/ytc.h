@@ -26,7 +26,8 @@ void ytc_free(void *p);
 void *ytc_json_malloc(size_t n);          /* for parse trees (freed with ytc_free); may equal ytc_malloc */
 long long ytc_now(void);                 /* unix time, seconds */
 void ytc_sleep_ms(int ms);
-void ytc_log(const char *msg);           /* one line */
+void ytc_log(const char *msg);
+extern volatile int ytc_rate_cleared;    /* the last rating request removed the rating */           /* one line */
 void ytc_lock(void);                     /* global mutex for core caches */
 void ytc_unlock(void);
 /* scratch files (the remuxed MP4 header lives in one instead of in memory) */
