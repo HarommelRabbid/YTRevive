@@ -44,6 +44,18 @@ void gd_media_url(buf *b, const char *vid, int itag) {
 	buf_puts(b, "?itag="); buf_putll(b, itag); buf_puts(b, "&type=video%2Fmp4%3B");
 }
 
+/* YouTube category name -> GData term (the terms categories.cat lists) */
+static const char *category_term(const char *label) {
+	static const char *const M[][2] = {
+		{"Film & Animation", "Film"}, {"Autos & Vehicles", "Autos"}, {"Music", "Music"}, {"Pets & Animals", "Animals"},
+		{"Sports", "Sports"}, {"Travel & Events", "Travel"}, {"Gaming", "Games"}, {"People & Blogs", "People"},
+		{"Comedy", "Comedy"}, {"Entertainment", "Entertainment"}, {"News & Politics", "News"}, {"Howto & Style", "Howto"},
+		{"Education", "Education"}, {"Science & Technology", "Tech"}, {"Nonprofits & Activism", "Nonprofit"},
+	};
+	for (unsigned i = 0; i < sizeof(M) / sizeof(M[0]); i++) if (!strcmp(label, M[i][0])) return M[i][1];
+	return "Entertainment";
+}
+
 void gd_video_entry(buf *b, const ytc_video *v, int root, const char *favorite_id, int batch_code) {
 	const char *vid = v->id;
 	const char *cid = v->channel_id;
@@ -63,24 +75,28 @@ void gd_video_entry(buf *b, const ytc_video *v, int root, const char *favorite_i
 	buf_puts(b, "<published>"); gd_iso(b, v->published); buf_puts(b, "</published><updated>"); gd_iso(b, v->published); buf_puts(b, "</updated>");
 	if (favorite_id) tag(b, "yt:favoriteId", favorite_id);
 	buf_puts(b, "<category scheme='http://schemas.google.com/g/2005#kind' term='http://gdata.youtube.com/schemas/2007#video'/>");
-	buf_puts(b, "<category scheme='http://gdata.youtube.com/schemas/2007/categories.cat'"); attr(b, "term", cat); attr(b, "label", cat); buf_puts(b, "/>");
+	buf_puts(b, "<category scheme='http://gdata.youtube.com/schemas/2007/categories.cat'"); attr(b, "term", category_term(cat)); attr(b, "label", cat); buf_puts(b, "/>");
 	tag(b, "title", (v->title && *v->title) ? v->title : "(untitled)");
 	buf_puts(b, "<content type='application/x-shockwave-flash' src='http://www.youtube.com/v/"); buf_puts(b, vid);
 	buf_puts(b, "?version=3&amp;f=videos&amp;app=youtube_gdata'/>");
 	buf_puts(b, "<link rel='alternate' type='text/html' href='http://www.youtube.com/watch?v="); buf_puts(b, vid); buf_puts(b, "&amp;feature=youtube_gdata'/>");
 	buf_puts(b, "<link rel='http://gdata.youtube.com/schemas/2007#video.related' type='application/atom+xml' href='" GDATA "/feeds/api/videos/");
 	buf_puts(b, vid); buf_puts(b, "/related?v=2'/>");
+	buf_puts(b, "<link rel='http://gdata.youtube.com/schemas/2007#mobile' type='text/html' href='http://m.youtube.com/details?v=");
+	buf_puts(b, vid); buf_puts(b, "'/>");
 	buf_puts(b, "<link rel='http://gdata.youtube.com/schemas/2007#uploader' type='application/atom+xml' href='" GDATA "/feeds/api/users/");
-	buf_xml(b, uid_of(cid)); buf_puts(b, "?v=2'/>");
+	buf_xml(b, cid[0] ? cid : "unknown"); buf_puts(b, "?v=2'/>");
 	if (favorite_id) {
 		buf_puts(b, "<link rel='edit' type='application/atom+xml' href='" GDATA "/feeds/api/users/default/favorites/"); buf_xml(b, favorite_id); buf_puts(b, "?v=2'/>");
 	}
 	buf_puts(b, "<link rel='self' type='application/atom+xml' href='" GDATA "/feeds/api/videos/"); buf_puts(b, vid); buf_puts(b, "?v=2'/>");
 	buf_puts(b, "<author>"); tag(b, "name", author);
-	buf_puts(b, "<uri>" GDATA "/feeds/api/users/"); buf_xml(b, uid_of(cid)); buf_puts(b, "</uri>");
+	buf_puts(b, "<uri>" GDATA "/feeds/api/users/"); buf_xml(b, cid[0] ? cid : "unknown"); buf_puts(b, "</uri>");
 	tag(b, "yt:userId", uid_of(cid)); buf_puts(b, "</author>");
-	buf_puts(b, "<yt:accessControl action='comment' permission='allowed'/><yt:accessControl action='rate' permission='allowed'/>"
-	            "<yt:accessControl action='embed' permission='allowed'/><yt:accessControl action='list' permission='allowed'/>");
+	/* same set as the bridge server; 'syndicate' allows playback outside the website (devices) */
+	buf_puts(b, "<yt:accessControl action='comment' permission='allowed'/><yt:accessControl action='commentVote' permission='allowed'/>"
+	            "<yt:accessControl action='rate' permission='allowed'/><yt:accessControl action='embed' permission='allowed'/>"
+	            "<yt:accessControl action='list' permission='allowed'/><yt:accessControl action='syndicate' permission='allowed'/>");
 	buf_puts(b, "<gd:comments><gd:feedLink rel='http://gdata.youtube.com/schemas/2007#comments' href='" GDATA "/feeds/api/videos/");
 	buf_puts(b, vid); buf_puts(b, "/comments?v=2' countHint='0'/></gd:comments>");
 	buf_puts(b, "<media:group>");
@@ -96,7 +112,9 @@ void gd_video_entry(buf *b, const ytc_video *v, int root, const char *favorite_i
 	}
 	buf_puts(b, "<media:credit role='uploader' scheme='urn:youtube'"); attr(b, "yt:display", author); buf_putc(b, '>'); buf_xml(b, cid); buf_puts(b, "</media:credit>");
 	buf_puts(b, "<media:description type='plain'>"); buf_xml(b, v->desc); buf_puts(b, "</media:description>");
+	buf_puts(b, "<media:keywords></media:keywords>");
 	buf_puts(b, "<media:license type='text/html' href='http://www.youtube.com/t/terms'>youtube</media:license>");
+	buf_puts(b, "<media:player url='http://www.youtube.com/watch?v="); buf_puts(b, vid); buf_puts(b, "&amp;feature=youtube_gdata_player'/>");
 	static const struct { const char *n; int w, h; } th[] = {{"default", 120, 90}, {"mqdefault", 320, 180}, {"hqdefault", 480, 360}, {"sddefault", 640, 480}};
 	for (int i = 0; i < 4; i++) {
 		buf_puts(b, "<media:thumbnail url='http://i.ytimg.com/vi/"); buf_puts(b, vid); buf_putc(b, '/'); buf_puts(b, th[i].n);

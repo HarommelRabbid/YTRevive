@@ -43,6 +43,7 @@ cJSON *it_browse(const char *id, const char *params, const char *gl);
 cJSON *it_continue(const char *endpoint, const char *token);
 cJSON *it_next(const char *video_id);
 int it_has_visitor(void);
+void it_ensure_visitor(void);
 const char *it_vos_ua(void);      /* User-Agent the visionos client's stream URLs expect */
 
 void extract_videos(const cJSON *root, vlist *out);

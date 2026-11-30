@@ -199,6 +199,9 @@ static long long parse_iso(const char *s) {
 /* ------------------------------------------------------------------ InnerTube */
 static char g_visitor[160];
 int it_has_visitor(void) { return g_visitor[0] != 0; }
+cJSON *it_search(const char *q, const char *params, const char *gl);
+/* the player endpoints answer {} without visitorData; any response hands one out */
+void it_ensure_visitor(void) { if (!g_visitor[0]) cJSON_Delete(it_search("music", 0, 0)); }
 
 static void json_escape(buf *b, const char *s) {
 	buf_putc(b, '"');
@@ -573,10 +576,21 @@ static void fetch_meta(void *arg) {
 	if (ytc_cfg.enrich) {
 		buf b; buf_init(&b);
 		buf_puts(&b, "\"videoId\":\""); buf_puts(&b, v->id); buf_puts(&b, "\",\"contentCheckOk\":true,\"racyCheckOk\":true");
-		/* only the metadata: the full player response is ~10x bigger (streamingData etc.) */
-		cJSON *p = it_call_ex(CLIENT_VISIONOS, "player", b.p, 0, 0, "videoDetails,microformat.playerMicroformatRenderer(publishDate,uploadDate,category)");
+		/* Metadata only, from the WEB client: unlike visionos it includes the microformat
+		 * (upload date, category). Its streams are unusable without a PO token, but the
+		 * field mask leaves them out anyway, so the response is only a few KB. */
+		cJSON *p = it_call_ex(CLIENT_WEB, "player", b.p, 0, 0, "videoDetails,microformat.playerMicroformatRenderer(publishDate,uploadDate,category)");
 		buf_free(&b);
 		const cJSON *vd = J(p, "videoDetails");
+		if (!vd) {
+			char *dump = p ? cJSON_PrintUnformatted(p) : 0;
+			buf lb; buf_init(&lb);
+			buf_puts(&lb, "[core] no metadata for "); buf_puts(&lb, v->id); buf_puts(&lb, ": ");
+			if (dump) buf_put(&lb, dump, (int)strlen(dump) < 160 ? (int)strlen(dump) : 160); else buf_puts(&lb, "no response");
+			ytc_log(lb.p);
+			buf_free(&lb);
+			ytc_free(dump);
+		}
 		if (vd) {
 			m.title = ytc_strdup(jstr(vd, "title"));
 			m.author = ytc_strdup(jstr(vd, "author"));
@@ -622,6 +636,7 @@ static void fetch_meta(void *arg) {
 		buf_free(&u);
 	}
 	merge_into(v, &m);
+	if (!m.title || !*m.title) { video_free(&m); return; } /* lookup failed: don't cache it, try again next time */
 	ytc_lock();
 	int slot = meta_find(v->id);
 	if (slot < 0) slot = g_meta_next++ % META_SLOTS;
@@ -643,7 +658,10 @@ void enrich(vlist *l) {
 		ytc_unlock();
 		todo[n++] = v;
 	}
-	if (n) ytc_parallel(fetch_meta, todo, n, ytc_cfg.workers > 0 ? ytc_cfg.workers : 4);
+	if (n) {
+		it_ensure_visitor();
+		ytc_parallel(fetch_meta, todo, n, ytc_cfg.workers > 0 ? ytc_cfg.workers : 4);
+	}
 	for (int i = 0; i < l->n; i++) remember_name(l->v[i].author, l->v[i].channel_id);
 }
 

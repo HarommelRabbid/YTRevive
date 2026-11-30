@@ -452,7 +452,7 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 
 static ytc_media *build(const char *id, int hd) {
 	long long t0 = ytc_now();
-	if (!it_has_visitor()) cJSON_Delete(it_search("music", 0, 0)); /* the visionos client needs visitorData */
+	it_ensure_visitor(); /* the visionos client needs visitorData */
 	buf body; buf_init(&body);
 	buf_puts(&body, "\"videoId\":\""); buf_puts(&body, id); buf_puts(&body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true");
 	int st = 0;
