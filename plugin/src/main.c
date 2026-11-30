@@ -297,6 +297,27 @@ static char g_callback_url[256];
  * the core answers once the user has approved on youtube.com/activate. */
 #include "signin_srv.h"
 static char g_signin_page[64];
+static char g_signin_data[1024];
+
+/* A short data: URL (1.8.0's 1.4 KB one was refused with 0x80100600; maybe for its
+ * length): only characters a URL can't carry are escaped. */
+static int short_data_url(const char *code, const char *cb, const char *sid) {
+	char html[512];
+	sceClibSnprintf(html, sizeof(html),
+	    "<title>YouTube sign in</title><h1>Code: %s</h1><p>On a phone or computer go to youtube.com/activate, enter the code "
+	    "and allow access. Then <a href=\"%s?code=%s\">continue</a>.</p>", code, cb, sid);
+	static const char hex[] = "0123456789ABCDEF";
+	int pos = 0;
+	if (!append_raw(g_signin_data, &pos, sizeof(g_signin_data), "data:text/html,")) return 0;
+	for (const unsigned char *q = (const unsigned char *)html; *q; q++) {
+		if (pos + 4 >= (int)sizeof(g_signin_data)) return 0;
+		int keep = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || s_contains("-_.~:/=,;!()*@<>", (char[2]){(char)*q, 0});
+		if (keep) g_signin_data[pos++] = (char)*q;
+		else { g_signin_data[pos++] = '%'; g_signin_data[pos++] = hex[*q >> 4]; g_signin_data[pos++] = hex[*q & 15]; }
+	}
+	g_signin_data[pos] = 0;
+	return pos;
+}
 static int signin_page(BrowserCBParam *param, BrowserCBParam *np) {
 	if (!core_ready()) return 0;
 	ytc_response r;
@@ -338,6 +359,16 @@ static int hook_launch_browser(BrowserCBParam *param) {
 	if (param && param->url && s_starts(param->url, auth_prefix) && g_core && g_signin_plugin) {
 		BrowserCBParam np;
 		if (signin_page(param, &np)) {
+			/* first a short data: page (no server needed), then the page server */
+			int dl = g_si_sid[0] ? short_data_url(g_si_code, g_si_cb, g_si_sid) : 0;
+			if (dl > 0) {
+				BrowserCBParam dp = np;
+				dp.url = g_signin_data;
+				dp.url_len = (unsigned)dl;
+				int r = TAI_CONTINUE(int, ref_browser, &dp);
+				log_printf("[browser] data: page (%d bytes) -> %08x", dl, r);
+				if (r >= 0) return r;
+			}
 			int r = TAI_CONTINUE(int, ref_browser, &np);
 			log_printf("[browser] launch -> %08x", r);
 			return r;
@@ -736,7 +767,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.8.3 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.8.4 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
