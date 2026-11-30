@@ -594,13 +594,22 @@ static void fetch_meta(void *arg) {
 		}
 		cJSON_Delete(p);
 	}
-	if (ytc_cfg.ryd) {
+	/* plain HTTP: the API answers without redirecting, and the Vita's TLS stack
+	 * can't talk to it. After repeated failures, skip it for 10 minutes. */
+	static int ryd_fails;
+	static long long ryd_off_until;
+	if (ytc_cfg.ryd && ytc_now() >= ryd_off_until) {
 		buf u; buf_init(&u);
-		buf_puts(&u, "https://returnyoutubedislikeapi.com/votes?videoId="); buf_puts(&u, v->id);
+		buf_puts(&u, "http://returnyoutubedislikeapi.com/votes?videoId="); buf_puts(&u, v->id);
 		int st = 0, len = 0;
 		char *out = 0;
 		ytc_header h[] = {{"User-Agent", WEB_UA}, {"Accept", "application/json"}};
-		if (ytc_http("GET", u.p, h, 2, 0, 0, &st, &out, &len) >= 0 && st == 200 && out) {
+		int ok = ytc_http("GET", u.p, h, 2, 0, 0, &st, &out, &len) >= 0 && st == 200 && out;
+		ytc_lock();
+		if (ok) ryd_fails = 0;
+		else if (++ryd_fails >= 3) { ryd_off_until = ytc_now() + 600; ryd_fails = 0; ytc_log("[core] dislike API unreachable, pausing it for 10 minutes"); }
+		ytc_unlock();
+		if (ok) {
 			cJSON *r = cJSON_ParseWithLength(out, len);
 			m.likes = (long long)cJSON_GetNumberValue(J(r, "likes"));
 			m.dislikes = (long long)cJSON_GetNumberValue(J(r, "dislikes"));

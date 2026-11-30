@@ -20,7 +20,7 @@
  *   server=http://192.168.1.50:8787
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   region=US     region for feeds and search
- *   hd=1  ryd=1  workers=4  heap_mb=8
+ *   hd=1  ryd=1  workers=4  heap_mb=12
  *   rewrite_callback=1
  *   log=0
  */
@@ -61,7 +61,7 @@ static int g_rewrite_cb = 1;
 static int g_log = 0;
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
-static int g_heap_mb = 8;
+static int g_heap_mb = 12;
 static void maybe_start_selftest(void);
 
 static void log_printf(const char *fmt, ...) {
@@ -174,14 +174,10 @@ static void try_hook(SceUID *uid, tai_hook_ref_t *ref, uint32_t nid, const void 
 		log_printf("hooked %s (%08x)", name, r);
 		return;
 	}
-	if (r == (SceUID)0x9001000A) return; /* SceHttp not loaded yet: retried after the next sysmodule load */
-	/* The import hook can fail even though the app imports the function (seen with
-	 * sceHttpCreateRequest). Hook the function in SceLibHttp itself instead. That
-	 * also sees the core's own calls, which is harmless: the core never talks to a
-	 * redirected host, so those pass straight through. */
-	SceUID e = taiHookFunctionExport(ref, "SceLibHttp", NID_LIB_SCEHTTP, nid, fn);
-	if (e >= 0) *uid = e;
-	log_printf("hook %s: import %08x, export %08x", name, r, e);
+	/* 9001000A: SceHttp not loaded yet, retried after the next sysmodule load.
+	 * No export-hook fallback: patching SceLibHttp's code (1.5.2-1.5.4) could
+	 * leak into other processes and freeze the system when switching apps. */
+	if (r != (SceUID)0x9001000A) log_printf("hook %s failed: %08x", name, r);
 }
 #include "vhttp.h"
 
@@ -224,8 +220,8 @@ static int hook_sceHttpCreateRequestWithURL(int connId, int method, const char *
 	return r;
 }
 
-static tai_hook_ref_t ref_status, ref_send, ref_req;
-static SceUID hk_status = -1, hk_send = -1, hk_req = -1;
+static tai_hook_ref_t ref_status, ref_send;
+static SceUID hk_status = -1, hk_send = -1;
 
 static int hook_sceHttpGetStatusCode(int reqId, int *statusCode) {
 	vreq *v = vreq_get(reqId);
@@ -243,22 +239,6 @@ static int hook_sceHttpSendRequest(int reqId, const void *data, unsigned int siz
 	return r;
 }
 
-static int hook_sceHttpCreateRequest(int connId, int method, const char *path, unsigned long long contentLength) {
-	const char *origin = conn_map_get(connId);
-	log_printf("[http] create conn=%08x (%s) m=%d %s lr=%p", connId, origin ? origin : "?", method, path ? path : "?", __builtin_return_address(0));
-	if (origin && path && path[0] == '/') {
-		char *full = urlbuf_get();
-		int pos = 0;
-		if (append_raw(full, &pos, URLBUF_SIZE, origin) && append_raw(full, &pos, URLBUF_SIZE, path)) {
-			int v = vreq_create(method, full);
-			if (v) return v;
-		}
-	}
-	int r = TAI_CONTINUE(int, ref_req, connId, method, path, contentLength);
-	log_printf("[http] req(path) m=%d %s = %08x", method, path ? path : "?", r);
-	remember_req(r, path);
-	return r;
-}
 
 static int hook_sceHttpCreateConnection(int tmplId, const char *serverName, const char *scheme, unsigned short port, int enableKeepalive) {
 	if (serverName && host_is_redirected(serverName, s_len(serverName))) {
@@ -419,32 +399,15 @@ static void release_cache_hooks(void) {
 static tai_hook_ref_t ref_sm_load, ref_sm_unload;
 static SceUID hk_sm_load = -1, hk_sm_unload = -1;
 
-/* sceHttpCreateRequest2 / sceHttpCreateRequestWithURL2 take the method as a string.
- * The ELF we analyzed doesn't import them, but the app on a user's Vita may. */
-static tai_hook_ref_t ref_req2, ref_requrl2;
-static SceUID hk_req2 = -1, hk_requrl2 = -1;
+/* The app creates every gdata request with sceHttpCreateRequestWithURL2 (method as a
+ * string, URL as a path on a host connection). */
+static tai_hook_ref_t ref_requrl2;
+static SceUID hk_requrl2 = -1;
 
 static int method_num(const char *m) {
 	static const char *const N[] = {"GET", "POST", "HEAD", "OPTIONS", "PUT", "DELETE", "TRACE", "CONNECT"};
 	for (int i = 0; m && i < 8; i++) if (!sceClibStrncmp(m, N[i], 8)) return i;
 	return -1;
-}
-static int hook_sceHttpCreateRequest2(int connId, const char *method, const char *path, unsigned long long contentLength) {
-	const char *origin = conn_map_get(connId);
-	log_printf("[http] create2 conn=%08x (%s) %s %s lr=%p", connId, origin ? origin : "?", method ? method : "?", path ? path : "?",
-	           __builtin_return_address(0));
-	int m = method_num(method);
-	if (m >= 0 && origin && path && path[0] == '/') {
-		char *full = urlbuf_get();
-		int pos = 0;
-		if (append_raw(full, &pos, URLBUF_SIZE, origin) && append_raw(full, &pos, URLBUF_SIZE, path)) {
-			int v = vreq_create(m, full);
-			if (v) return v;
-		}
-	}
-	int r = TAI_CONTINUE(int, ref_req2, connId, method, path, contentLength);
-	remember_req(r, path);
-	return r;
 }
 static int hook_sceHttpCreateRequestWithURL2(int connId, const char *method, const char *url, unsigned long long contentLength) {
 	log_printf("[http] createURL2 conn=%08x %s %s lr=%p", connId, method ? method : "?", url ? url : "?", __builtin_return_address(0));
@@ -498,13 +461,9 @@ static void install_http_hooks(void) {
 	if (g_log || g_core) { /* needed for virtual requests; otherwise diagnostics only */
 		try_hook(&hk_status, &ref_status, 0x27071691, hook_sceHttpGetStatusCode, "sceHttpGetStatusCode");
 		try_hook(&hk_send, &ref_send, 0x9CA58B99, hook_sceHttpSendRequest, "sceHttpSendRequest");
-		try_hook(&hk_req, &ref_req, 0xB0284270, hook_sceHttpCreateRequest, "sceHttpCreateRequest");
 	}
 	install_vhttp_hooks();
-	if (g_core || g_log) {
-		if (hk_req2 < 0) { SceUID e = taiHookFunctionExport(&ref_req2, "SceLibHttp", NID_LIB_SCEHTTP, 0x857D9242, hook_sceHttpCreateRequest2); if (e >= 0) { hk_req2 = e; log_printf("hooked sceHttpCreateRequest2 (export %08x)", e); } }
-		if (hk_requrl2 < 0) { SceUID e = taiHookFunctionExport(&ref_requrl2, "SceLibHttp", NID_LIB_SCEHTTP, 0x1B6B7983, hook_sceHttpCreateRequestWithURL2); if (e >= 0) { hk_requrl2 = e; log_printf("hooked sceHttpCreateRequestWithURL2 (export %08x)", e); } }
-	}
+	try_hook(&hk_requrl2, &ref_requrl2, 0x1B6B7983, hook_sceHttpCreateRequestWithURL2, "sceHttpCreateRequestWithURL2");
 }
 
 static void release_http_hooks(void) {
@@ -513,9 +472,7 @@ static void release_http_hooks(void) {
 	if (hk_conn >= 0) { taiHookRelease(hk_conn, ref_conn); hk_conn = -1; }
 	if (hk_status >= 0) { taiHookRelease(hk_status, ref_status); hk_status = -1; }
 	if (hk_send >= 0) { taiHookRelease(hk_send, ref_send); hk_send = -1; }
-	if (hk_req >= 0) { taiHookRelease(hk_req, ref_req); hk_req = -1; }
 	release_vhttp_hooks();
-	if (hk_req2 >= 0) { taiHookRelease(hk_req2, ref_req2); hk_req2 = -1; }
 	if (hk_requrl2 >= 0) { taiHookRelease(hk_requrl2, ref_requrl2); hk_requrl2 = -1; }
 }
 
@@ -552,7 +509,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.5.4 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.5.5 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

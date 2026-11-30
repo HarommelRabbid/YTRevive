@@ -26,4 +26,4 @@ ryd=1
 # Parallel requests while loading a page (1-8). Lower = less memory, slower pages.
 workers=4
 # Memory reserved for the built-in bridge, in MB (falls back to less if the app can't spare it)
-heap_mb=16
+heap_mb=12
