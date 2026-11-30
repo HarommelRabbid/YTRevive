@@ -714,7 +714,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 	req_url u;
 	parse_url(url, &u);
 	int get = !strcmp(method, "GET");
-	char s[8][200];
+	char s[8][128]; /* path segments (runs on the app's threads too: keep the stack small) */
 	for (int i = 0; i < 8; i++) seg(u.path, i, s[i], sizeof(s[i]));
 
 	if (!strcmp(u.path, "/youtube/accounts/registerDevice")) {

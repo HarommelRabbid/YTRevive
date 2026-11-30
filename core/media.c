@@ -512,16 +512,22 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 		}
 		t->mu = ytc_mutex_new();
 	}
-	/* chunks interleaved by start time */
+	/* Chunk order: an audio chunk goes before the video chunk it overlaps, i.e. audio
+	 * leads. The app's player stops downloading where the last *video* chunk ends,
+	 * so a trailing audio chunk was never fetched (the last seconds had no sound,
+	 * then "An error has occurred", and replays tried to resume the download). */
 	m->c = ytc_malloc((total ? total : 1) * sizeof(mchunk));
 	if (!m->c) { media_free(m); return 0; }
 	int i0 = 0, i1 = 0;
 	unsigned long long ts0 = 0, ts1 = 0; /* start time of the next fragment, in each track's timescale */
 	while (i0 < m->t[0].nf || i1 < m->t[1].nf) {
+		unsigned long long d0 = 0;
+		if (i0 < m->t[0].nf) for (int s = 0; s < m->t[0].f[i0].ns; s++) d0 += m->t[0].f[i0].s[s].dur;
 		int take_video;
 		if (i0 >= m->t[0].nf) take_video = 0;
 		else if (i1 >= m->t[1].nf) take_video = 1;
-		else take_video = ts0 * m->t[1].timescale <= ts1 * m->t[0].timescale;
+		else /* video first only if it ends before the next audio chunk starts */
+			take_video = (ts0 + d0) * m->t[1].timescale <= ts1 * m->t[0].timescale;
 		mtrack *t = &m->t[take_video ? 0 : 1];
 		mfrag *f = &t->f[take_video ? i0 : i1];
 		unsigned long long fd = 0;
