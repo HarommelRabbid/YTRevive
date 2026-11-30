@@ -502,6 +502,10 @@ static int hook_sceHttpCreateRequestWithURL2(int connId, const char *method, con
 			full = append_raw(b, &pos, URLBUF_SIZE, origin) && append_raw(b, &pos, URLBUF_SIZE, url) ? b : 0;
 		}
 		int v = full ? vreq_create(m, full) : 0;
+		/* The app preloads the next related video in full (GET on this path; the player
+		 * itself uses CreateRequestWithURL). That second remux and download during
+		 * playback took the memory channel pages and comments need: decline it. */
+		if (v && m == 0 && s_contains(full, "/vp/")) { vreq *pv = vreq_get(v); if (pv) pv->preload = 1; }
 		if (v) return v;
 	}
 	const char *u = rewrite_url(url);
@@ -680,7 +684,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.7.8 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.7.9 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

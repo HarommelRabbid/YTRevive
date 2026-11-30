@@ -310,6 +310,15 @@ cJSON *it_browse(const char *id, const char *params, const char *gl) { (void)gl;
 cJSON *it_continue(const char *endpoint, const char *token) { return it_simple(CLIENT_WEB, endpoint, "continuation", token, 0, 0); }
 cJSON *it_next(const char *video_id) { return it_simple(CLIENT_WEB, "next", "videoId", video_id, 0, 0); }
 /* only the parts named by mask (X-Goog-FieldMask): the full response is ~400 KB */
+cJSON *it_browse_mask(const char *id, const char *mask) {
+	buf b;
+	buf_init(&b);
+	buf_puts(&b, "\"browseId\":\""); buf_puts(&b, id); buf_putc(&b, '"');
+	cJSON *r = it_call_ex(CLIENT_WEB, "browse", b.p, 0, 0, mask);
+	buf_free(&b);
+	return r;
+}
+
 cJSON *it_next_mask(const char *video_id, const char *mask) {
 	buf b;
 	buf_init(&b);

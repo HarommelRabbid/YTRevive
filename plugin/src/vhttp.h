@@ -19,7 +19,7 @@ typedef struct {
 	int method;
 	char *url, *auth, *body;
 	int body_len;
-	int sent, counted;
+	int sent, counted, preload;
 	long long pos;
 	ytc_response resp;
 	char range[64];
@@ -112,7 +112,7 @@ static int vreq_create(int method, const char *url) {
 			v->method = method;
 			v->url = ytc_strdup(url);
 			v->auth = v->body = 0;
-			v->body_len = v->sent = v->counted = 0;
+			v->body_len = v->sent = v->counted = v->preload = 0;
 			v->pos = 0;
 			v->range[0] = 0;
 			sceClibMemset(&v->resp, 0, sizeof(v->resp));
@@ -255,6 +255,12 @@ static int vreq_send(vreq *v, const void *data, unsigned int size) {
 		if (v->body) { sceClibMemcpy(v->body, data, size); v->body[size] = 0; v->body_len = (int)size; }
 	}
 	unsigned int t0 = sceKernelGetProcessTimeLow();
+	if (v->preload) {
+		log_printf("[core] declined the app's preload of %s", v->url);
+		v->resp.handled = 1;
+		v->resp.status = 503;
+		v->resp.content_type = "text/plain";
+	} else
 	vp_handle(method_name(v->method), v->url, v->auth, v->range[0] ? v->range : 0, v->body, v->body_len, &v->resp);
 	if (!v->resp.handled) { /* should not happen: ytc_wants said yes */
 		v->resp.handled = 1;

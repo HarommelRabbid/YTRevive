@@ -563,7 +563,10 @@ static void avatar_url(const char *src, buf *out) {
 static void channel_info(const char *cid, gd_channel *c) {
 	memset(c, 0, sizeof(*c));
 	strcpy(c->channel_id, cid);
-	cJSON *r = it_browse(cid, 0, 0);
+	/* only the header and metadata: the whole channel page is ~1 MB of JSON, more
+	 * than the Vita has free while a video plays */
+	cJSON *r = it_browse_mask(cid, "metadata.channelMetadataRenderer(title,description,avatar),header");
+	if (!r) r = it_browse(cid, 0, 0);
 	const cJSON *md = J(J(r, "metadata"), "channelMetadataRenderer");
 	c->name = ytc_strdup(jstr(md, "title"));
 	c->description = ytc_strdup(jstr(md, "description"));
