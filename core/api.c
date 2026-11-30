@@ -1353,7 +1353,9 @@ static void create_playlist(ytc_response *resp, const char *body) {
 	{ buf m; buf_init(&m); buf_puts(&m, "[core] playlist/create: HTTP "); buf_putll(&m, st); buf_puts(&m, id ? " ok" : " no id"); ytc_log(m.p); buf_free(&m); }
 	if (st == 401) { cJSON_Delete(r); need_auth(resp); return; }
 	/* not 403: the app takes a 403 for "signed out" and asks to sign in again */
-	if (!id) { cJSON_Delete(r); resp_error(resp, 400, "InvalidRequestUriException", "YouTube refused to create the playlist"); return; }
+	/* YouTube answers "Precondition check failed" for the TV sign-in. Not 403 (the app
+	 * asks to sign in again) and not 400 (the app says the name is taken): a plain error */
+	if (!id) { cJSON_Delete(r); resp_error(resp, 500, "InternalServerError", "YouTube does not allow creating playlists with this sign-in"); return; }
 	gd_playlist p;
 	memset(&p, 0, sizeof(p));
 	p.id = ytc_strdup(id);
