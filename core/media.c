@@ -272,6 +272,12 @@ static int pick(const cJSON *af, int video, int hd, mtrack *t) {
 			if ((int)cJSON_GetNumberValue(J(f, "itag")) != pref[i] || !jstr(f, "url") || !J(f, "indexRange")) continue;
 			const char *mt = jstr(f, "mimeType");
 			if (!mt || !strstr(mt, video ? "avc1" : "mp4a")) continue;
+			/* The app sets its decoder up for at most 1280x720: a vertical "720p" (720x1280)
+			 * or even "480p" (480x854) is too tall and the player gives up. */
+			if (video) {
+				int w = (int)cJSON_GetNumberValue(J(f, "width")), h = (int)cJSON_GetNumberValue(J(f, "height"));
+				if (w > 1280 || h > 720) continue;
+			}
 			/* drm/dubbed variants share itags; prefer the original audio track */
 			const cJSON *at = J(f, "audioTrack");
 			if (at && cJSON_IsFalse(J(at, "audioIsDefault"))) continue;
