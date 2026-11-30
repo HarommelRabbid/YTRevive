@@ -115,6 +115,37 @@ static int parse_range(const char *h, long long size, long long *a, long long *b
 	return *a <= *b ? 1 : -1;
 }
 
+/* RFC 1123 date, e.g. "Mon, 30 Nov 2026 09:05:00 GMT" */
+static void http_date(buf *b, long long t) {
+	static const char *const D[] = {"Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"};
+	static const char *const M[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+	long long days = t / 86400, sec = t % 86400;
+	const char *dow = D[days % 7];
+	/* civil from days (Howard Hinnant) */
+	long long z = days + 719468, era = z / 146097, doe = z - era * 146097;
+	long long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365, y = yoe + era * 400;
+	long long doy = doe - (365 * yoe + yoe / 4 - yoe / 100), mp = (5 * doy + 2) / 153;
+	long long d = doy - (153 * mp + 2) / 5 + 1, m = mp < 10 ? mp + 3 : mp - 9;
+	if (m <= 2) y++;
+	char tmp[40];
+	int i = 0;
+	const char *p = dow;
+	while (*p) tmp[i++] = *p++;
+	tmp[i++] = ','; tmp[i++] = ' ';
+	tmp[i++] = (char)('0' + d / 10); tmp[i++] = (char)('0' + d % 10); tmp[i++] = ' ';
+	for (p = M[m - 1]; *p;) tmp[i++] = *p++;
+	tmp[i++] = ' ';
+	tmp[i++] = (char)('0' + y / 1000); tmp[i++] = (char)('0' + y / 100 % 10); tmp[i++] = (char)('0' + y / 10 % 10); tmp[i++] = (char)('0' + y % 10);
+	tmp[i++] = ' ';
+	int hh = (int)(sec / 3600), mm = (int)(sec / 60 % 60), ss = (int)(sec % 60);
+	tmp[i++] = (char)('0' + hh / 10); tmp[i++] = (char)('0' + hh % 10); tmp[i++] = ':';
+	tmp[i++] = (char)('0' + mm / 10); tmp[i++] = (char)('0' + mm % 10); tmp[i++] = ':';
+	tmp[i++] = (char)('0' + ss / 10); tmp[i++] = (char)('0' + ss % 10);
+	tmp[i] = 0;
+	buf_puts(b, tmp);
+	buf_puts(b, " GMT");
+}
+
 static void video(ytc_response *resp, const char *id, int itag, int head, const char *range) {
 	int hd = ytc_cfg.hd && (itag == 22 || itag == 37 || itag == 38);
 	ytc_media *m = media_get(id, hd);
@@ -146,6 +177,8 @@ static void video(ytc_response *resp, const char *id, int itag, int head, const 
 	resp->media_len = b - a + 1;
 	/* PAF's HttpFile fails with 0x80AF5053 without Last-Modified */
 	buf h; buf_init(&h);
+	/* the same set of headers the bridge server sent */
+	buf_puts(&h, "Date: "); http_date(&h, ytc_now()); buf_puts(&h, "\r\nServer: YTRevive\r\nCache-Control: no-cache\r\n");
 	buf_puts(&h, "Last-Modified: Mon, 01 Jan 2024 00:00:00 GMT\r\nAccept-Ranges: bytes\r\nETag: \"");
 	buf_puts(&h, id); buf_putc(&h, '-'); buf_putll(&h, size); buf_puts(&h, "\"\r\n");
 	if (pr) { buf_puts(&h, "Content-Range: bytes "); buf_putll(&h, a); buf_putc(&h, '-'); buf_putll(&h, b); buf_putc(&h, '/'); buf_putll(&h, size); buf_puts(&h, "\r\n"); }

@@ -255,7 +255,9 @@ static int hook_sceHttpCreateConnection(int tmplId, const char *serverName, cons
 		return r;
 	}
 	log_printf("[http] connection %s://%s:%u (not redirected)", scheme ? scheme : "?", serverName ? serverName : "?", port);
-	return TAI_CONTINUE(int, ref_conn, tmplId, serverName, scheme, port, enableKeepalive);
+	int r = TAI_CONTINUE(int, ref_conn, tmplId, serverName, scheme, port, enableKeepalive);
+	conn_map_put(r, scheme, serverName, port, 0); /* e.g. ytrevive.local: requests on it are answered by the core */
+	return r;
 }
 
 #include "selftest.h"
@@ -515,7 +517,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.2 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.3 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

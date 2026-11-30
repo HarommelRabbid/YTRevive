@@ -66,7 +66,7 @@ typedef struct {
 	 * read with ytc_media_read(); released by ytc_response_free */
 	ytc_media *media;
 	long long media_start, media_len;
-	char headers[256];  /* extra response header lines, "Name: value\r\n" each */
+	char headers[512];  /* extra response header lines, "Name: value\r\n" each */
 } ytc_response;
 
 /* reads up to n bytes at off; returns bytes read (0 = end) or <0 on error. May block on the network. */

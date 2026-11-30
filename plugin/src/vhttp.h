@@ -23,7 +23,7 @@ typedef struct {
 	long long pos;
 	ytc_response resp;
 	char range[64];
-	char headers[512];
+	char headers[768];
 } vreq;
 static vreq g_vreq[VREQ_SLOTS];
 static int g_core = 1;  /* config core=1 */
@@ -129,6 +129,23 @@ static int vreq_create(int method, const char *url) {
 /* every call the app makes on a virtual id is logged (log=1), to spot unsupported ones */
 #define VLOG(v, what) do { if (g_log) log_printf("[vreq] %08x %s", (int)(VREQ_BASE + ((v) - g_vreq)), what); } while (0)
 
+/* Diagnostics: which header fields the app looks up in our responses, and what it gets */
+static tai_hook_ref_t ref_v_parsehdr;
+static SceUID hk_v_parsehdr = -1;
+static int hook_v_ParseResponseHeader(const char *header, unsigned int len, const char *field, const char **value, unsigned int *vlen) {
+	int r = TAI_CONTINUE(int, ref_v_parsehdr, header, len, field, value, vlen);
+	if (g_log && header >= (const char *)g_vreq && header < (const char *)(g_vreq + VREQ_SLOTS)) {
+		char v[96] = "";
+		if (r >= 0 && value && *value && vlen) {
+			unsigned int n = *vlen < sizeof(v) - 1 ? *vlen : sizeof(v) - 1;
+			sceClibMemcpy(v, *value, n);
+			v[n] = 0;
+		}
+		log_printf("[vreq] ParseResponseHeader %s -> %08x '%s'", field ? field : "?", r, v);
+	}
+	return r;
+}
+
 static tai_hook_ref_t ref_v_autoredir, ref_v_getautoredir, ref_v_authen, ref_v_authcb, ref_v_retry, ref_v_sslcb;
 static SceUID hk_v_autoredir = -1, hk_v_getautoredir = -1, hk_v_authen = -1, hk_v_authcb = -1, hk_v_retry = -1, hk_v_sslcb = -1;
 /* per-request settings PAF's file downloader makes; accepted and ignored on virtual requests */
@@ -212,6 +229,7 @@ static int vreq_send(vreq *v, const void *data, unsigned int size) {
 	                clen, v->resp.headers);
 	log_printf("[core] %s %s%s%s -> %d, %lld bytes, %u ms", method_name(v->method), v->url, v->range[0] ? " " : "", v->range,
 	           v->resp.status, clen, (sceKernelGetProcessTimeLow() - t0) / 1000);
+	if (g_log && v->resp.content_type && !s_ieq_n(v->resp.content_type, "application/atom", 16)) log_printf("[vreq] headers:\n%s", v->headers);
 	return 0;
 }
 
@@ -225,6 +243,7 @@ static int hook_v_GetResponseContentLength(int id, unsigned long long *len) {
 static int hook_v_ReadData(int id, void *data, unsigned int size) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_read, id, data, size);
+	if (g_log && !v->resp.media) log_printf("[vreq] %08x ReadData %u (at %lld of %d)", id, size, v->pos, v->resp.body_len);
 	if (v->method == 2) return 0;
 	if (v->resp.media) { /* video: streamed from googlevideo on the media thread */
 		long long left = v->resp.media_len - v->pos;
@@ -263,6 +282,7 @@ static int hook_v_AbortRequest(int id) {
 static int hook_v_DeleteRequest(int id) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_delreq, id);
+	VLOG(v, "DeleteRequest");
 	if (v->resp.media) log_printf("[core] video request closed after %lld of %lld bytes", v->pos, v->resp.media_len);
 	ytc_free(v->url); ytc_free(v->auth); ytc_free(v->body);
 	ytc_response_free(&v->resp);
@@ -285,6 +305,7 @@ static void install_vhttp_hooks(void) {
 	try_hook(&hk_v_allhdr, &ref_v_allhdr, 0x11F6C27F, hook_v_GetAllResponseHeaders, "sceHttpGetAllResponseHeaders");
 	try_hook(&hk_v_abort, &ref_v_abort, 0xEA61662F, hook_v_AbortRequest, "sceHttpAbortRequest");
 	try_hook(&hk_v_delreq, &ref_v_delreq, 0x3D3D29AD, hook_v_DeleteRequest, "sceHttpDeleteRequest");
+	try_hook(&hk_v_parsehdr, &ref_v_parsehdr, 0x03A6C89E, hook_v_ParseResponseHeader, "sceHttpParseResponseHeader");
 	try_hook(&hk_v_autoredir, &ref_v_autoredir, 0x34891C3F, hook_v_SetAutoRedirect, "sceHttpSetAutoRedirect");
 	try_hook(&hk_v_getautoredir, &ref_v_getautoredir, 0x6EAD73EB, hook_v_GetAutoRedirect, "sceHttpGetAutoRedirect");
 	try_hook(&hk_v_authen, &ref_v_authen, 0x11EC42D0, hook_v_SetAuthEnabled, "sceHttpSetAuthEnabled");
@@ -299,7 +320,7 @@ static void release_vhttp_hooks(void) {
 	RELEASE(hk_v_trecv, ref_v_trecv) RELEASE(hk_v_tsend, ref_v_tsend) RELEASE(hk_v_tres, ref_v_tres)
 	RELEASE(hk_v_len, ref_v_len) RELEASE(hk_v_read, ref_v_read) RELEASE(hk_v_allhdr, ref_v_allhdr)
 	RELEASE(hk_v_abort, ref_v_abort) RELEASE(hk_v_delreq, ref_v_delreq)
-	RELEASE(hk_v_autoredir, ref_v_autoredir) RELEASE(hk_v_getautoredir, ref_v_getautoredir) RELEASE(hk_v_authen, ref_v_authen)
+	RELEASE(hk_v_parsehdr, ref_v_parsehdr) RELEASE(hk_v_autoredir, ref_v_autoredir) RELEASE(hk_v_getautoredir, ref_v_getautoredir) RELEASE(hk_v_authen, ref_v_authen)
 	RELEASE(hk_v_authcb, ref_v_authcb) RELEASE(hk_v_retry, ref_v_retry) RELEASE(hk_v_sslcb, ref_v_sslcb)
 }
 #endif
