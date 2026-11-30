@@ -2,7 +2,7 @@
 
 YTRevive is a single taiHEN user plugin, `ytrevive.suprx`, that loads into the official YouTube app and answers its requests itself. The app still speaks YouTube's 2012-era **GData v2** API, which Google shut down long ago. The plugin translates every call to today's YouTube (InnerTube) on the Vita itself, and plays videos by combining YouTube's separate video and audio streams into one MP4 on the fly. No PC or server is needed.
 
-It doesn't patch the app's code: it only hooks imports (`SceHttp`, the web-browser launcher and a few file functions), so it doesn't depend on addresses.
+It mostly hooks imports (`SceHttp`, the web-browser launcher and a few file functions), which don't depend on addresses. The one exception is two small hooks inside the app that turn the Like/Dislike button off when you tap it again to remove your rating; they're installed only after checking that the app is the 2.30 patch build, and are skipped on any other build.
 
 | In the app | What you get |
 |---|---|
@@ -13,7 +13,7 @@ It doesn't patch the app's code: it only hooks imports (`SceHttp`, the web-brows
 | Playback | Up to 720p (H.264 + AAC), streamed: it starts after a few seconds, long videos included |
 | Channel pages | Name, picture, description, subscribers, total views, uploads, playlists |
 | Sign in | YouTube's TV code flow: enter a code at youtube.com/activate on your phone |
-| Signed in | Recommended, new subscription videos, subscriptions list, subscribe/unsubscribe, like/dislike, Favorites (your Liked videos), Watch Later, your uploads and playlists, adding/removing videos in your playlists |
+| Signed in | Recommended, new subscription videos, subscriptions list, subscribe/unsubscribe, like/dislike (tap again to remove), Favorites (your Liked videos), Watch Later, your uploads and playlists, adding/removing videos in your playlists |
 
 ### Known limitations
 
