@@ -191,6 +191,7 @@ static void video(ytc_response *resp, const char *id, int itag, int head, const 
 /* ------------------------------------------------------------------ pagers */
 enum { PG_SEARCH, PG_RELATED, PG_UPLOADS, PG_PLAYLIST, PG_STATIC, PG_AUTH };
 static const char *g_tok; /* OAuth access token of the current request (signed-in feeds), or NULL */
+static void tok_key(char out[12]);
 typedef struct {
 	char key[300];
 	int kind, started, done;
@@ -256,7 +257,22 @@ static void pager_ensure(pager *p, int n) {
 			/* only the related-videos column (about 60% of the response) */
 			case PG_RELATED: r = it_next_mask(p->arg1, "contents.twoColumnWatchNextResults.secondaryResults"); break;
 			case PG_UPLOADS: r = it_browse(p->arg1, "EgZ2aWRlb3PyBgQKAjoA", 0); break;
-			case PG_PLAYLIST: { char id[200] = "VL"; strncat(id, p->arg1, sizeof(id) - 3); r = it_browse(id, 0, 0); break; }
+			case PG_PLAYLIST: { /* signed in: as the account first (private and unlisted playlists), then anonymously */
+				char id[200] = "VL"; strncat(id, p->arg1, sizeof(id) - 3);
+				if (g_tok) {
+					buf b; buf_init(&b);
+					buf_puts(&b, "\"browseId\":\""); buf_puts(&b, id); buf_putc(&b, '"');
+					int st = 0;
+					cJSON *x = it_call(CLIENT_TV, "browse", b.p, g_tok, &st);
+					buf_free(&b);
+					vlist t; vlist_init(&t); extract_videos(x, &t);
+					int n = t.n; vlist_free(&t);
+					if (n) { r = x; strcpy(p->arg2, "tv"); break; }
+					cJSON_Delete(x);
+				}
+				r = it_browse(id, 0, 0);
+				break;
+			}
 			case PG_AUTH: { /* signed-in browse: the TV client first, WEB if it gives no videos */
 				buf b; buf_init(&b);
 				buf_puts(&b, "\"browseId\":\""); buf_puts(&b, p->arg1); buf_putc(&b, '"');
@@ -283,7 +299,7 @@ static void pager_ensure(pager *p, int n) {
 			} else add_items(p, r, 0, 0);
 		} else if (p->token) {
 			const char *ep = p->kind == PG_SEARCH ? "search" : p->kind == PG_RELATED ? "next" : "browse";
-			if (p->kind == PG_AUTH) {
+			if (p->kind == PG_AUTH || (p->kind == PG_PLAYLIST && !strcmp(p->arg2, "tv") && g_tok)) {
 				buf b; buf_init(&b);
 				buf_puts(&b, "\"continuation\":\""); buf_puts(&b, p->token); buf_putc(&b, '"');
 				r = it_call(strcmp(p->arg2, "web") ? CLIENT_TV : CLIENT_WEB, "browse", b.p, g_tok, 0);
@@ -1555,6 +1571,7 @@ static int dispatch_impl(const char *method, const char *url, const char *range,
 	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && get) {
 		if (dry) return 1;
 		char key[256] = "playlist:"; strncat(key, s[3], 200);
+		if (g_tok) { char k[12]; tok_key(k); strcat(key, ":"); strcat(key, k); } /* private playlists are per account */
 		render_page(resp, up, pager_get(key, PG_PLAYLIST, s[3], 0), "Playlist", "tag:youtube.com,2008:playlist", 0);
 		return 1;
 	}
