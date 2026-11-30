@@ -42,6 +42,7 @@ cJSON *it_search(const char *q, const char *params, const char *gl);
 cJSON *it_browse(const char *id, const char *params, const char *gl);
 cJSON *it_continue(const char *endpoint, const char *token);
 cJSON *it_next(const char *video_id);
+cJSON *it_next_mask(const char *video_id, const char *mask); /* X-Goog-FieldMask */
 int it_has_visitor(void);
 void it_ensure_visitor(void);
 const char *it_vos_ua(void);      /* User-Agent the visionos client's stream URLs expect */

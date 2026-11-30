@@ -21,7 +21,7 @@
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   play=1        play videos from the plugin (0 = from the server)
  *   region=US     region for feeds and search
- *   hd=1  ryd=1  workers=4  heap_mb=10  heap_mem=auto (or main / cdram / phycont)
+ *   hd=1  ryd=1  workers=4  heap_mb=10 (most memory the core may hold at once)
  *   rewrite_callback=1
  *   log=0
  */
@@ -380,13 +380,15 @@ static tai_hook_ref_t ref_memblock;
 static SceUID hk_memblock = -1;
 static SceUID hook_sceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockOpt *opt) {
 	SceUID r = TAI_CONTINUE(SceUID, ref_memblock, name, type, size, opt);
-	log_printf("[mem] app AllocMemBlock %s type %08x %u KB -> %08x", name ? name : "?", (unsigned)type, (unsigned)(size >> 10), r);
-	if (r < 0) vp_log_free_memory("after the failed allocation");
+	if (g_log) log_printf("[mem] app AllocMemBlock %s type %08x %u KB -> %08x", name ? name : "?", (unsigned)type, (unsigned)(size >> 10), r);
+	if (r < 0) vp_log_free_memory("after the app's failed allocation");
+	if (name && s_starts(name, "SceVideoCoreAvcDec")) { g_vdec_ready = 1; g_vstart_ms = 0; } /* the last decoder block */
 	return r;
 }
 
 static void install_cache_hooks(void) {
-	if (g_log) hk_memblock = taiHookFunctionImport(&ref_memblock, TAI_MAIN_MODULE, 0x37FE725A, 0xB9D5EBDE, hook_sceKernelAllocMemBlock);
+	/* always: it also tells the video-start gate (vhttp.h) when the decoder is ready */
+	hk_memblock = taiHookFunctionImport(&ref_memblock, TAI_MAIN_MODULE, 0x37FE725A, 0xB9D5EBDE, hook_sceKernelAllocMemBlock);
 	hk_devinfo = taiHookFunctionImport(&ref_devinfo, TAI_MAIN_MODULE, NID_LIB_SCEAPPUTILCACHE, NID_sceAppUtilCacheGetDevInfo, hook_sceAppUtilCacheGetDevInfo);
 	hk_open = taiHookFunctionImport(&ref_open, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoOpen, hook_sceIoOpen);
 	hk_remove = taiHookFunctionImport(&ref_remove, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoRemove, hook_sceIoRemove);
@@ -607,7 +609,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.7.0 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.7.1 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

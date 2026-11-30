@@ -20,6 +20,7 @@ static long g_cur, g_peak;
 static pthread_mutex_t g_amu = PTHREAD_MUTEX_INITIALIZER;
 static void mem_acct(long d) { pthread_mutex_lock(&g_amu); g_cur += d; if (g_cur > g_peak) g_peak = g_cur; pthread_mutex_unlock(&g_amu); }
 void *ytc_malloc(size_t n) { size_t *p = malloc(n + 16); if (!p) return 0; *p = n; mem_acct((long)n); return (char *)p + 16; }
+void *ytc_json_malloc(size_t n) { return ytc_malloc(n); }
 void ytc_free(void *q) { if (!q) return; size_t *p = (size_t *)((char *)q - 16); mem_acct(-(long)*p); free(p); }
 void *ytc_realloc(void *q, size_t n) {
 	if (!q) return ytc_malloc(n);
@@ -34,6 +35,29 @@ void ytc_log(const char *m) { fprintf(stderr, "[ytc] %s\n", m); }
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 void ytc_lock(void) { pthread_mutex_lock(&g_mu); }
 void ytc_unlock(void) { pthread_mutex_unlock(&g_mu); }
+static void scratch_path(char *out, int max, const char *name) {
+	const char *dir = getenv("YTC_SCRATCH");
+	snprintf(out, max, "%s/ytc_%s", dir ? dir : "/tmp", name);
+}
+int ytc_file_write(const char *name, const void *data, int n) {
+	char path[512];
+	scratch_path(path, sizeof(path), name);
+	FILE *f = fopen(path, "wb");
+	if (!f) return -1;
+	int ok = (int)fwrite(data, 1, n, f) == n;
+	fclose(f);
+	return ok ? 0 : -1;
+}
+int ytc_file_read(const char *name, long long off, void *dst, int n) {
+	char path[512];
+	scratch_path(path, sizeof(path), name);
+	FILE *f = fopen(path, "rb");
+	if (!f) return -1;
+	fseek(f, off, SEEK_SET);
+	int r = (int)fread(dst, 1, n, f);
+	fclose(f);
+	return r;
+}
 void *ytc_mutex_new(void) { pthread_mutex_t *m = malloc(sizeof(*m)); pthread_mutex_init(m, 0); return m; }
 void ytc_mutex_lock(void *m) { pthread_mutex_lock(m); }
 void ytc_mutex_unlock(void *m) { pthread_mutex_unlock(m); }

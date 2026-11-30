@@ -208,8 +208,42 @@ static int hook_v_SetRecvTimeOut(int id, unsigned int us) { return vreq_get(id) 
 static int hook_v_SetSendTimeOut(int id, unsigned int us) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_tsend, id, us); }
 static int hook_v_SetResolveTimeOut(int id, unsigned int us) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_tres, id, us); }
 
+/* While a video starts, the decoder takes nearly all free memory (it fails with
+ * "An error has occurred" otherwise). Requests the app fires at the same time
+ * (related, comments, channel) wait until the H.264 decoder has its memory
+ * (seen by the sceKernelAllocMemBlock hook in main.c), 15 s at most. */
+static volatile unsigned int g_vstart_ms; /* 0 = no video starting */
+static volatile int g_vdec_ready;
+
+static int s_contains(const char *h, const char *n) {
+	if (!h) return 0;
+	for (; *h; h++) {
+		int i = 0;
+		while (n[i] && h[i] == n[i]) i++;
+		if (!n[i]) return 1;
+	}
+	return 0;
+}
+
+static unsigned int now_ms(void) { return sceKernelGetProcessTimeLow() / 1000; }
+
+static void video_gate(vreq *v) {
+	int is_video = s_contains(v->url, "/vp/");
+	if (is_video) {
+		if (v->method == 2 && !g_vstart_ms) { g_vstart_ms = now_ms() | 1; g_vdec_ready = 0; }
+		return;
+	}
+	if (!g_vstart_ms || g_vdec_ready) return;
+	unsigned int t0 = now_ms();
+	log_printf("[mem] %s waits for the video decoder", v->url);
+	while (g_vstart_ms && !g_vdec_ready && now_ms() - g_vstart_ms < 15000) sceKernelDelayThread(100 * 1000);
+	g_vstart_ms = 0;
+	log_printf("[mem] decoder %s, continuing after %u ms", g_vdec_ready ? "ready" : "not seen (timeout)", now_ms() - t0);
+}
+
 static int vreq_send(vreq *v, const void *data, unsigned int size) {
 	if (v->sent) return 0;
+	video_gate(v);
 	if (data && size) {
 		v->body = ytc_malloc(size + 1);
 		if (v->body) { sceClibMemcpy(v->body, data, size); v->body[size] = 0; v->body_len = (int)size; }

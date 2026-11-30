@@ -199,7 +199,7 @@ typedef struct {
 	long long ts;
 } pager;
 
-#define PAGERS 12
+#define PAGERS 6
 static pager *g_pagers[PAGERS];
 
 static pager *pager_get(const char *key, int kind, const char *a1, const char *a2) {
@@ -252,7 +252,8 @@ static void pager_ensure(pager *p, int n) {
 			p->started = 1;
 			switch (p->kind) {
 			case PG_SEARCH: r = it_search(p->arg1, p->arg2[0] ? p->arg2 : 0, 0); break;
-			case PG_RELATED: r = it_next(p->arg1); break;
+			/* only the related-videos column (about 60% of the response) */
+			case PG_RELATED: r = it_next_mask(p->arg1, "contents.twoColumnWatchNextResults.secondaryResults"); break;
 			case PG_UPLOADS: r = it_browse(p->arg1, "EgZ2aWRlb3PyBgQKAjoA", 0); break;
 			case PG_PLAYLIST: { char id[200] = "VL"; strncat(id, p->arg1, sizeof(id) - 3); r = it_browse(id, 0, 0); break; }
 			default: p->done = 1; return;
@@ -476,7 +477,8 @@ static void comments_ensure(clist *l, int n) {
 	while (l->n < n && !l->done && guard++ < 6) {
 		if (!l->started) {
 			l->started = 1;
-			cJSON *r = it_next(l->vid);
+			/* only the comment section header with its token: ~1 KB instead of ~400 KB */
+			cJSON *r = it_next_mask(l->vid, "contents.twoColumnWatchNextResults.results.results.contents.itemSectionRenderer");
 			tokctx t = {0};
 			jfind_all(r, "itemSectionRenderer", find_comment_section, &t);
 			l->token = t.tok ? ytc_strdup(t.tok) : 0;
@@ -697,7 +699,7 @@ static int seg(const char *path, int idx, char *out, int max) { /* idx-th path s
 }
 
 void ytc_init(void) {
-	cJSON_Hooks h = {ytc_malloc, ytc_free};
+	cJSON_Hooks h = {ytc_json_malloc, ytc_free}; /* parse trees in their own pool on the Vita */
 	cJSON_InitHooks(&h);
 	media_init();
 }

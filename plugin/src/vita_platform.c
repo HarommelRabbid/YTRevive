@@ -14,9 +14,30 @@ int taiGetModuleExportFunc(const char *modname, unsigned int libnid, unsigned in
 void ytr_log(const char *msg);  /* main.c */
 
 /* ------------------------------------------------------------------ heap */
-static SceClibMspace g_ms;
-static SceUID g_heap_mb = -1;
-static int g_heap_size;
+/* The app's video decoder needs nearly all free memory while a video plays
+ * (~8 MB main + all 18 MB phycont for 720p), so the plugin can't keep a fixed
+ * heap. Memory is taken in small pieces from main memory and given back as
+ * soon as it's unused:
+ *   - allocations < 128 KB come from 1 MB arenas (mspace); an arena is freed
+ *     when its last allocation is,
+ *   - bigger ones get their own memory block, freed with them.
+ * Every allocation has an 8-byte header (size + kind), so realloc can copy. */
+#define ARENA_SIZE (1024 * 1024)
+#define BIG_MIN (128 * 1024)
+#define MAX_ARENAS 32
+#define TAG_SMALL 0x59545231u /* "YTR1" */
+#define TAG_BIG 0x59545232u   /* "YTR2" */
+
+typedef struct { unsigned int size, tag; } ahdr;                    /* 8 bytes, keeps 8-byte alignment */
+typedef struct { SceUID uid; char *base; SceClibMspace ms; int live; } arena;
+typedef struct { SceUID uid; unsigned int pad; } bighdr;           /* before ahdr for big blocks */
+
+/* two pools: 0 = general, 1 = JSON trees (always freed after each request, so
+ * their arenas empty completely instead of being pinned by long-lived data) */
+static arena g_ar[2][MAX_ARENAS];
+static int g_nar[2];
+static long long g_in_use, g_cap = 10LL << 20; /* bytes of memory blocks held, cap from heap_mb */
+static int g_heap_ready;
 static SceKernelLwMutexWork g_heap_mu __attribute__((aligned(8)));
 static SceKernelLwMutexWork g_core_mu __attribute__((aligned(8)));
 
@@ -25,87 +46,143 @@ void vp_log_free_memory(const char *when) {
 	sceClibMemset(&fm, 0, sizeof(fm));
 	fm.size = sizeof(fm);
 	if (sceKernelGetFreeMemorySize(&fm) < 0) return;
-	char m[160];
-	sceClibSnprintf(m, sizeof(m), "[mem] %s: free main %d KB, cdram %d KB, phycont %d KB", when, fm.size_user >> 10, fm.size_cdram >> 10,
-	                fm.size_phycont >> 10);
+	char m[200];
+	sceClibSnprintf(m, sizeof(m), "[mem] %s: free main %d KB, cdram %d KB, phycont %d KB (plugin holds %d KB in %d arenas)", when,
+	                fm.size_user >> 10, fm.size_cdram >> 10, fm.size_phycont >> 10, (int)(g_in_use >> 10), g_nar[0] + g_nar[1]);
 	ytr_log(m);
 }
 
-static int free_kb(int kind) {
-	SceKernelFreeMemorySizeInfo fm;
-	sceClibMemset(&fm, 0, sizeof(fm));
-	fm.size = sizeof(fm);
-	if (sceKernelGetFreeMemorySize(&fm) < 0) return -1;
-	return (kind == 2 ? fm.size_phycont : kind == 1 ? fm.size_cdram : fm.size_user) >> 10;
+static SceUID block_alloc(unsigned int size, void **base) {
+	if (g_in_use + size > g_cap) return -1;
+	SceUID uid = sceKernelAllocMemBlock("ytr_mem", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, size, NULL);
+	if (uid < 0) return uid;
+	sceKernelGetMemBlockBase(uid, base);
+	g_in_use += size;
+	return uid;
+}
+static void block_free(SceUID uid, unsigned int size) {
+	sceKernelFreeMemBlock(uid);
+	g_in_use -= size;
 }
 
-/* Memory the app's video player still needs when playback starts (from logs with
- * log=1): the decoder takes ~3.7 MB of main memory and ~7 MB of phycont
- * (SceVideoCtlVideoCore*). Whatever the plugin takes must leave that free. */
-#define RESERVE_MB 8
-
-/* kind: 0 = main memory (the app's own budget), 1 = cdram, 2 = phycont, 3 = auto (phycont, else main) */
 int vp_init(int heap_mb, int kind) {
-	static const unsigned int TYPES[3] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
-	                                      SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW};
-	static const char *const NAMES[3] = {"main", "cdram", "phycont"};
-	if (kind < 0 || kind > 3) kind = 3;
-	vp_log_free_memory("before the plugin heap");
-	int kinds[2], nk = 0;
-	if (kind == 3) { kinds[nk++] = 2; kinds[nk++] = 0; }
-	else { kinds[nk++] = kind; if (kind) kinds[nk++] = 0; }
-	for (int i = 0; i < nk && g_heap_mb < 0; i++) {
-		int k = kinds[i];
-		int avail = free_kb(k);
-		int mb = heap_mb;
-		if (avail >= 0 && (avail >> 10) - RESERVE_MB < mb) mb = (avail >> 10) - RESERVE_MB;
-		for (; mb >= 4 && g_heap_mb < 0; mb -= 1) {
-			g_heap_mb = sceKernelAllocMemBlock("ytr_heap", TYPES[k], mb << 20, NULL);
-			if (g_heap_mb >= 0) { g_heap_size = mb << 20; kind = k; }
-		}
-		if (g_heap_mb < 0) {
-			char m[120];
-			sceClibSnprintf(m, sizeof(m), "[mem] no room for a heap in %s memory (%d KB free, %d MB kept for the video player)", NAMES[k],
-			                avail, RESERVE_MB);
-			ytr_log(m);
-		}
-	}
-	if (g_heap_mb < 0) return g_heap_mb;
-	{
-		char m[80];
-		sceClibSnprintf(m, sizeof(m), "[mem] plugin heap: %d MB of %s memory", g_heap_size >> 20, NAMES[kind < 3 ? kind : 0]);
-		ytr_log(m);
-	}
-	vp_log_free_memory("after the plugin heap");
-	void *base = 0;
-	sceKernelGetMemBlockBase(g_heap_mb, &base);
-	g_ms = sceClibMspaceCreate(base, g_heap_size);
-	if (!g_ms) return -1;
+	(void)kind; /* always main memory now; heap_mem= is ignored */
+	if (g_heap_ready) return (int)(g_cap >> 20);
+	if (heap_mb >= 2) g_cap = (long long)heap_mb << 20;
 	sceKernelCreateLwMutex(&g_heap_mu, "ytr_heap", 0, 0, NULL);
 	sceKernelCreateLwMutex(&g_core_mu, "ytr_core", 2 /* recursive */, 0, NULL);
-	return g_heap_size >> 20;
+	g_heap_ready = 1;
+	char m[96];
+	sceClibSnprintf(m, sizeof(m), "[mem] plugin memory on demand, up to %d MB of main memory", (int)(g_cap >> 20));
+	ytr_log(m);
+	vp_log_free_memory("at start");
+	return (int)(g_cap >> 20);
 }
 
-void *ytc_malloc(size_t n) {
+static void oom(size_t n) {
+	char m[80];
+	sceClibSnprintf(m, sizeof(m), "out of memory for %u bytes", (unsigned)n);
+	vp_log_free_memory(m);
+}
+
+static void *alloc_locked(int pool, size_t n) {
+	if (n >= BIG_MIN) {
+		unsigned int total = (unsigned int)((n + sizeof(bighdr) + sizeof(ahdr) + 0xFFF) & ~0xFFFu);
+		void *base = 0;
+		SceUID uid = block_alloc(total, &base);
+		if (uid < 0) return 0;
+		bighdr *bh = (bighdr *)base;
+		bh->uid = uid;
+		bh->pad = total;
+		ahdr *h = (ahdr *)(bh + 1);
+		h->size = (unsigned int)n;
+		h->tag = TAG_BIG;
+		return h + 1;
+	}
+	size_t need = n + sizeof(ahdr);
+	for (int pass = 0; pass < 2; pass++) {
+		arena *ar = g_ar[pool];
+		for (int i = 0; i < g_nar[pool]; i++) {
+			ahdr *h = (ahdr *)sceClibMspaceMalloc(ar[i].ms, need);
+			if (h) {
+				ar[i].live++;
+				h->size = (unsigned int)n;
+				h->tag = TAG_SMALL;
+				return h + 1;
+			}
+		}
+		if (pass || g_nar[pool] >= MAX_ARENAS) break;
+		void *base = 0;
+		SceUID uid = block_alloc(ARENA_SIZE, &base);
+		if (uid < 0) break;
+		SceClibMspace ms = sceClibMspaceCreate(base, ARENA_SIZE);
+		if (!ms) { block_free(uid, ARENA_SIZE); break; }
+		arena *na = &g_ar[pool][g_nar[pool]++];
+		na->uid = uid; na->base = base; na->ms = ms; na->live = 0;
+	}
+	return 0;
+}
+
+static void free_locked(void *p) {
+	ahdr *h = (ahdr *)p - 1;
+	if (h->tag == TAG_BIG) {
+		bighdr *bh = (bighdr *)h - 1;
+		h->tag = 0;
+		block_free(bh->uid, bh->pad);
+		return;
+	}
+	for (int pool = 0; pool < 2; pool++) {
+		arena *ar = g_ar[pool];
+		for (int i = 0; i < g_nar[pool]; i++) {
+			if ((char *)h >= ar[i].base && (char *)h < ar[i].base + ARENA_SIZE) {
+				h->tag = 0;
+				sceClibMspaceFree(ar[i].ms, h);
+				if (--ar[i].live == 0) { /* give the arena back */
+					sceClibMspaceDestroy(ar[i].ms);
+					block_free(ar[i].uid, ARENA_SIZE);
+					ar[i] = ar[--g_nar[pool]];
+				}
+				return;
+			}
+		}
+	}
+	ytr_log("[mem] free of an unknown pointer ignored");
+}
+
+static void *pool_malloc(int pool, size_t n) {
+	if (!n) n = 1;
 	sceKernelLockLwMutex(&g_heap_mu, 1, NULL);
-	void *p = sceClibMspaceMalloc(g_ms, n ? n : 1);
+	void *p = alloc_locked(pool, n);
 	sceKernelUnlockLwMutex(&g_heap_mu, 1);
-	if (!p) ytr_log("[core] out of memory");
+	if (!p) oom(n);
 	return p;
 }
-void *ytc_realloc(void *p, size_t n) {
-	if (!p) return ytc_malloc(n);
+void *ytc_json_malloc(size_t n) { return pool_malloc(1, n); }
+
+void *ytc_malloc(size_t n) {
+	if (!n) n = 1;
 	sceKernelLockLwMutex(&g_heap_mu, 1, NULL);
-	void *q = sceClibMspaceRealloc(g_ms, p, n ? n : 1);
+	void *p = alloc_locked(0, n);
 	sceKernelUnlockLwMutex(&g_heap_mu, 1);
-	if (!q) ytr_log("[core] out of memory (realloc)");
-	return q;
+	if (!p) oom(n);
+	return p;
 }
 void ytc_free(void *p) {
 	if (!p) return;
 	sceKernelLockLwMutex(&g_heap_mu, 1, NULL);
-	sceClibMspaceFree(g_ms, p);
+	free_locked(p);
 	sceKernelUnlockLwMutex(&g_heap_mu, 1);
+}
+void *ytc_realloc(void *p, size_t n) {
+	if (!p) return ytc_malloc(n);
+	if (!n) n = 1;
+	ahdr *h = (ahdr *)p - 1;
+	if (h->size >= n && (h->tag == TAG_SMALL || n >= BIG_MIN / 2)) { return p; } /* shrinking: keep it */
+	void *q = ytc_malloc(n);
+	if (!q) return 0;
+	sceClibMemcpy(q, p, h->size < n ? h->size : n);
+	ytc_free(p);
+	return q;
 }
 /* cJSON's default allocator references these (the core installs ytc_* hooks anyway) */
 void *malloc(size_t n) { return ytc_malloc(n); }
@@ -117,9 +194,31 @@ void ytc_log(const char *m) { ytr_log(m); }
 void ytc_lock(void) { sceKernelLockLwMutex(&g_core_mu, 1, NULL); }
 void ytc_unlock(void) { sceKernelUnlockLwMutex(&g_core_mu, 1); }
 
+/* ------------------------------------------------------------------ scratch files */
+#include <psp2/io/fcntl.h>
+static void scratch_path(char *out, int max, const char *name) { sceClibSnprintf(out, max, "ux0:data/ytrevive/%s", name); }
+int ytc_file_write(const char *name, const void *data, int n) {
+	char path[96];
+	scratch_path(path, sizeof(path), name);
+	SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+	if (fd < 0) return fd;
+	int w = sceIoWrite(fd, data, n);
+	sceIoClose(fd);
+	return w == n ? 0 : -1;
+}
+int ytc_file_read(const char *name, long long off, void *dst, int n) {
+	char path[96];
+	scratch_path(path, sizeof(path), name);
+	SceUID fd = sceIoOpen(path, SCE_O_RDONLY, 0);
+	if (fd < 0) return fd;
+	int r = sceIoPread(fd, dst, n, off);
+	sceIoClose(fd);
+	return r;
+}
+
 /* separate mutexes; the work area lives in the heap (user memory, 8-byte aligned) */
 void *ytc_mutex_new(void) {
-	SceKernelLwMutexWork *w = ytc_malloc(sizeof(SceKernelLwMutexWork)); /* mspace allocations are 8-byte aligned */
+	SceKernelLwMutexWork *w = ytc_malloc(sizeof(SceKernelLwMutexWork)); /* allocations are 8-byte aligned */
 	if (!w) return 0;
 	if (sceKernelCreateLwMutex(w, "ytr_mu", 0, 0, NULL) < 0) { ytc_free(w); return 0; }
 	return w;

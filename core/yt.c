@@ -301,6 +301,15 @@ cJSON *it_search(const char *q, const char *params, const char *gl) { (void)gl; 
 cJSON *it_browse(const char *id, const char *params, const char *gl) { (void)gl; return it_simple(CLIENT_WEB, "browse", "browseId", id, "params", params); }
 cJSON *it_continue(const char *endpoint, const char *token) { return it_simple(CLIENT_WEB, endpoint, "continuation", token, 0, 0); }
 cJSON *it_next(const char *video_id) { return it_simple(CLIENT_WEB, "next", "videoId", video_id, 0, 0); }
+/* only the parts named by mask (X-Goog-FieldMask): the full response is ~400 KB */
+cJSON *it_next_mask(const char *video_id, const char *mask) {
+	buf b;
+	buf_init(&b);
+	buf_puts(&b, "\"videoId\":\""); buf_puts(&b, video_id); buf_putc(&b, '"');
+	cJSON *r = it_call_ex(CLIENT_WEB, "next", b.p, 0, 0, mask);
+	buf_free(&b);
+	return r;
+}
 
 /* ------------------------------------------------------------------ extractors */
 static void set_str(char **dst, char *s) { ytc_free(*dst); *dst = s; }
@@ -540,7 +549,7 @@ int resolve_channel(const char *user, char out[25]) {
 }
 
 /* ------------------------------------------------------------------ enrichment */
-#define META_SLOTS 400
+#define META_SLOTS 150 /* kept small: the cache stays in memory while videos play */
 static ytc_video g_meta[META_SLOTS];
 static long long g_meta_ts[META_SLOTS];
 static int g_meta_next;

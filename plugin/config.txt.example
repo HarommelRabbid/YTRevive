@@ -29,9 +29,7 @@ hd=1
 ryd=1
 # Parallel requests while loading a page (1-8). Lower = less memory, slower pages.
 workers=4
-# Memory reserved for the built-in bridge, in MB (falls back to less if the app can't spare it)
+# Most memory the built-in bridge may use at once, in MB
 heap_mb=10
-# Where that memory comes from. auto (default) = phycont memory, else main memory, always
-# leaving 8 MB free for the app's video decoder (it needs ~3.7 MB main + ~7 MB phycont).
-# Other values: main, phycont, cdram (this app has no free cdram).
-heap_mem=auto
+# (1.7.1+) The plugin takes memory as it needs it and gives it back right away, because the
+# app's video decoder needs nearly all free memory while a video plays. heap_mb is the maximum.

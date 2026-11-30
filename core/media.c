@@ -20,7 +20,7 @@
 #endif
 
 #define MOOF_PROBE 4096
-#define WINDOW (512 * 1024)
+#define WINDOW (256 * 1024)
 #define MAX_FRAGS 6000
 
 typedef struct { unsigned size; int cts; unsigned dur; } msample; /* top bit of size = keyframe */
@@ -61,7 +61,7 @@ struct ytc_media {
 	mtrack t[2]; /* 0 = video, 1 = audio */
 	mchunk *c;
 	int nc;
-	char *head;
+	char *head;              /* NULL once it's in the scratch file */
 	int head_len;
 	long long total;
 	long long built;
@@ -528,6 +528,9 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 		c->t = (unsigned char)(take_video ? 0 : 1);
 	}
 	if (build_head(m) < 0) { mlog("moov: out of memory for", id, -1); media_free(m); return 0; }
+	/* the header (up to ~1 MB for a long video) goes to a scratch file: the decoder
+	 * needs nearly all memory while the video plays */
+	if (ytc_file_write("head.bin", m->head, m->head_len) == 0) { ytc_free(m->head); m->head = 0; }
 	/* the per-sample tables are in the moov now */
 	for (int ti = 0; ti < 2; ti++) for (int i = 0; i < m->t[ti].nf; i++) { ytc_free(m->t[ti].f[i].s); m->t[ti].f[i].s = 0; }
 	buf lb; buf_init(&lb);
@@ -615,8 +618,8 @@ int ytc_media_read(ytc_media *m, long long off, char *dst, int n) {
 	if (off + n > m->total) n = (int)(m->total - off);
 	if (off < m->head_len) {
 		int k = (int)(m->head_len - off) < n ? (int)(m->head_len - off) : n;
-		memcpy(dst, m->head + off, k);
-		return k;
+		if (m->head) { memcpy(dst, m->head + off, k); return k; }
+		return ytc_file_read("head.bin", off, dst, k);
 	}
 	/* chunk containing off */
 	int lo = 0, hi = m->nc - 1;
