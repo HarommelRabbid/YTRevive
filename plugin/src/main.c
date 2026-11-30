@@ -462,6 +462,51 @@ static void dump_http_imports(void) {
 	log_printf("[imports] %d libraries, module %s nid %08x", libs, info.name, (unsigned)info.module_nid);
 }
 
+/* ------------------------------------------------------------------ */
+/* Diagnostics (log=1): the app's own video pre-check (YouTube 2.30 patch  */
+/* eboot, PCSF00150). Offsets are from segment 0 of YouTubePlayerMain.     */
+/*   0x2f96d8  HEAD + cache space check -> ret, shortfall                 */
+/*   0x0f01aa  ScePafHttpFile "get info" (Content-Length, Last-Modified)  */
+/*   0x2f9d68  picks HD/SD: obj+0x40 = 0 HD, 1 SD, 3/4 error (+0x44 code) */
+/* ------------------------------------------------------------------ */
+static tai_hook_ref_t ref_d_check, ref_d_info, ref_d_state;
+static SceUID hk_d_check = -1, hk_d_info = -1, hk_d_state = -1;
+static int hook_d_check(void *obj, void *url, unsigned long long *shortfall) {
+	int r = TAI_CONTINUE(int, ref_d_check, obj, url, shortfall);
+	log_printf("[pdl] HEAD/space check -> %08x, shortfall %llu", r, shortfall ? *shortfall : 0ULL);
+	return r;
+}
+static int hook_d_info(void *file, unsigned char *info) {
+	int r = TAI_CONTINUE(int, ref_d_info, file, info);
+	log_printf("[pdl] HttpFile info -> %08x, length %lld", r, info && r == 0 ? *(long long *)(info + 8) : -1LL);
+	return r;
+}
+static int hook_d_state(unsigned char *obj) {
+	int r = TAI_CONTINUE(int, ref_d_state, obj);
+	log_printf("[pdl] quality pick -> ret %08x, state %d, code %08x", r, *(int *)(obj + 0x40), *(unsigned *)(obj + 0x44));
+	return r;
+}
+static void install_diag_hooks(void) {
+	tai_module_info_t info;
+	info.size = sizeof(info);
+	if (taiGetModuleInfo(TAI_MAIN_MODULE, &info) < 0) return;
+	/* only for the build these offsets come from: compare each function's first 8 bytes.
+	 * Segment 0 starts 0x36b17c bytes before the import table in that build. */
+	static const struct { unsigned off; unsigned char b[8]; } F[3] = {
+		{0x2f96d8, {0x2d, 0xe9, 0xf0, 0x4f, 0xd1, 0xb0, 0x4c, 0xf6}},
+		{0x0f01aa, {0x2d, 0xe9, 0xf0, 0x43, 0x8b, 0xb0, 0x4c, 0xf6}},
+		{0x2f9d68, {0x2d, 0xe9, 0xf0, 0x43, 0x83, 0xb0, 0x4c, 0xf6}},
+	};
+	const unsigned char *seg0 = (const unsigned char *)(info.imports_start - 0x36b17c);
+	for (int i = 0; i < 3; i++)
+		for (int k = 0; k < 8; k++)
+			if (seg0[F[i].off + k] != F[i].b[k]) { log_printf("[pdl] not the 2.30 patch build, no diagnostic hooks"); return; }
+	hk_d_check = taiHookFunctionOffset(&ref_d_check, info.modid, 0, 0x2f96d8, 1, hook_d_check);
+	hk_d_info = taiHookFunctionOffset(&ref_d_info, info.modid, 0, 0x0f01aa, 1, hook_d_info);
+	hk_d_state = taiHookFunctionOffset(&ref_d_state, info.modid, 0, 0x2f9d68, 1, hook_d_state);
+	log_printf("[pdl] diagnostic hooks: %08x %08x %08x", hk_d_check, hk_d_info, hk_d_state);
+}
+
 static void install_http_hooks(void) {
 	try_hook(&hk_conn_url, &ref_conn_url, NID_sceHttpCreateConnectionWithURL, hook_sceHttpCreateConnectionWithURL, "sceHttpCreateConnectionWithURL");
 	try_hook(&hk_req_url, &ref_req_url, NID_sceHttpCreateRequestWithURL, hook_sceHttpCreateRequestWithURL, "sceHttpCreateRequestWithURL");
@@ -517,12 +562,12 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.3 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.4 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
 	 * yet, and taking memory now can make them fail (1.5.0 crashed at boot). */
-	if (g_log) dump_http_imports();
+	if (g_log) { dump_http_imports(); install_diag_hooks(); }
 	g_core = g_core_cfg;
 	log_printf("[core] %s (heap %d MB on first use)", g_core ? "enabled" : "disabled", g_heap_mb);
 
@@ -544,6 +589,9 @@ int module_start(SceSize args, void *argp) {
 }
 
 int module_stop(SceSize args, void *argp) {
+	if (hk_d_check >= 0) taiHookRelease(hk_d_check, ref_d_check);
+	if (hk_d_info >= 0) taiHookRelease(hk_d_info, ref_d_info);
+	if (hk_d_state >= 0) taiHookRelease(hk_d_state, ref_d_state);
 	(void)args; (void)argp;
 	release_http_hooks();
 	release_cache_hooks();
