@@ -470,8 +470,22 @@ static void dump_http_imports(void) {
 /*   0x0f01aa  ScePafHttpFile "get info" (Content-Length, Last-Modified)  */
 /*   0x2f9d68  picks HD/SD: obj+0x40 = 0 HD, 1 SD, 3/4 error (+0x44 code) */
 /* ------------------------------------------------------------------ */
-static tai_hook_ref_t ref_d_check, ref_d_info, ref_d_state;
-static SceUID hk_d_check = -1, hk_d_info = -1, hk_d_state = -1;
+static tai_hook_ref_t ref_d_check, ref_d_info, ref_d_state, ref_d_done, ref_d_open;
+static SceUID hk_d_check = -1, hk_d_info = -1, hk_d_state = -1, hk_d_done = -1, hk_d_open = -1;
+/* 0x0c2e62: FreeSpaceCheckForPlay completion (player, job, status 0 = done / 1 = cancelled) */
+static int hook_d_done(unsigned char *player, unsigned char *job, int status) {
+	log_printf("[pdl] check job finished: status %d, job state %d, code %08x", status, *(int *)(job + 0x40), *(unsigned *)(job + 0x44));
+	int r = TAI_CONTINUE(int, ref_d_done, player, job, status);
+	log_printf("[pdl] -> player state %d, code %08x (ret %d)", *(int *)(player + 0x54), *(unsigned *)(player + 0x58), r);
+	return r;
+}
+/* 0x0be182: sets up cache0:pdl_cache.mp4 and the download */
+static int hook_d_open(int a0, int a1, int a2, int a3) {
+	log_printf("[pdl] download setup entered");
+	int r = TAI_CONTINUE(int, ref_d_open, a0, a1, a2, a3);
+	log_printf("[pdl] download setup -> %08x", r);
+	return r;
+}
 static int hook_d_check(void *obj, void *url, unsigned long long *shortfall) {
 	int r = TAI_CONTINUE(int, ref_d_check, obj, url, shortfall);
 	log_printf("[pdl] HEAD/space check -> %08x, shortfall %llu", r, shortfall ? *shortfall : 0ULL);
@@ -494,10 +508,12 @@ static void install_diag_hooks(void) {
 	/* only for the build these offsets come from: compare each function's first 6 bytes
 	 * (push + sub sp; the movw after them holds a relocated address).
 	 * Segment 0 starts 0x36b17c bytes before the import table in that build. */
-	static const struct { unsigned off; unsigned char b[8]; } F[3] = {
+	static const struct { unsigned off; unsigned char b[8]; } F[5] = {
 		{0x2f96d8, {0x2d, 0xe9, 0xf0, 0x4f, 0xd1, 0xb0, 0x4c, 0xf6}},
 		{0x0f01aa, {0x2d, 0xe9, 0xf0, 0x43, 0x8b, 0xb0, 0x4c, 0xf6}},
 		{0x2f9d68, {0x2d, 0xe9, 0xf0, 0x43, 0x83, 0xb0, 0x4c, 0xf6}},
+		{0x0c2e62, {0x2d, 0xe9, 0xf0, 0x41, 0x00, 0x24, 0x0f, 0x1c}},
+		{0x0be182, {0x2d, 0xe9, 0xf0, 0x4f, 0xef, 0xb0, 0x4c, 0xf6}},
 	};
 	SceKernelModuleInfo mi;
 	sceClibMemset(&mi, 0, sizeof(mi));
@@ -506,7 +522,7 @@ static void install_diag_hooks(void) {
 	const unsigned char *seg0 = (const unsigned char *)mi.segments[0].vaddr;
 	log_printf("[pdl] module info %08x, segment 0 at %p (imports at %p)", gr, seg0, (void *)info.imports_start);
 	if (gr < 0 || !seg0) return;
-	for (int i = 0; i < 3; i++)
+	for (int i = 0; i < 5; i++)
 		for (int k = 0; k < 6; k++)
 			if (seg0[F[i].off + k] != F[i].b[k]) {
 				const unsigned char *p = seg0 + F[i].off;
@@ -517,7 +533,9 @@ static void install_diag_hooks(void) {
 	hk_d_check = taiHookFunctionOffset(&ref_d_check, info.modid, 0, 0x2f96d8, 1, hook_d_check);
 	hk_d_info = taiHookFunctionOffset(&ref_d_info, info.modid, 0, 0x0f01aa, 1, hook_d_info);
 	hk_d_state = taiHookFunctionOffset(&ref_d_state, info.modid, 0, 0x2f9d68, 1, hook_d_state);
-	log_printf("[pdl] diagnostic hooks: %08x %08x %08x", hk_d_check, hk_d_info, hk_d_state);
+	hk_d_done = taiHookFunctionOffset(&ref_d_done, info.modid, 0, 0x0c2e62, 1, hook_d_done);
+	hk_d_open = taiHookFunctionOffset(&ref_d_open, info.modid, 0, 0x0be182, 1, hook_d_open);
+	log_printf("[pdl] diagnostic hooks: %08x %08x %08x %08x %08x", hk_d_check, hk_d_info, hk_d_state, hk_d_done, hk_d_open);
 }
 
 static void install_http_hooks(void) {
@@ -575,7 +593,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.6 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.7 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
@@ -605,6 +623,8 @@ int module_stop(SceSize args, void *argp) {
 	if (hk_d_check >= 0) taiHookRelease(hk_d_check, ref_d_check);
 	if (hk_d_info >= 0) taiHookRelease(hk_d_info, ref_d_info);
 	if (hk_d_state >= 0) taiHookRelease(hk_d_state, ref_d_state);
+	if (hk_d_done >= 0) taiHookRelease(hk_d_done, ref_d_done);
+	if (hk_d_open >= 0) taiHookRelease(hk_d_open, ref_d_open);
 	(void)args; (void)argp;
 	release_http_hooks();
 	release_cache_hooks();
