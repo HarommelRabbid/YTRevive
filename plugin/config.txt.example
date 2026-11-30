@@ -21,7 +21,7 @@ core=1
 #     combined into one MP4 on the fly; 360p = itag 134, 720p = itag 136, audio = itag 140)
 # 0 = videos come from the server, like 1.5
 play=1
-# Region for feeds and search: auto (the country the app asks for), or a code like US, GB, RO
+# Region for feeds and search: auto (the country the app asks for), or a code like US, GB, FR, etc.
 region=auto
 # Offer 720p (HD) streams
 hd=1
