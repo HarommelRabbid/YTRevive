@@ -297,8 +297,18 @@ static int hook_v_ReadData(int id, void *data, unsigned int size) {
 		if (left <= 0) return 0;
 		int want = (long long)size < left ? (int)size : (int)left;
 		if (!v->pos) VLOG(v, "ReadData (first video read)");
+		/* Always fill the whole request. Our reads used to stop at chunk and read-ahead
+		 * boundaries, and the app's downloader takes a short read near the end of the
+		 * file (the last ~150 KB) for the end of the download: the last second or two
+		 * never arrived, and playback ended with "An error has occurred". */
+		if (!v->pos) log_printf("[dl] app reads %u bytes at a time", size);
 		unsigned int t0 = now_ms();
-		int n = vp_media_read(v->resp.media, v->resp.media_start + v->pos, (char *)data, want);
+		int n = 0;
+		while (n < want) {
+			int r = vp_media_read(v->resp.media, v->resp.media_start + v->pos + n, (char *)data + n, want - n);
+			if (r <= 0) { if (!n) n = r; break; }
+			n += r;
+		}
 		unsigned int dt = now_ms() - t0;
 		if (n <= 0) {
 			log_printf("[core] video read failed (%d) at %lld of %lld after %u ms", n, v->pos, v->resp.media_len, dt);
