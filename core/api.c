@@ -1003,7 +1003,10 @@ static void subscribe(ytc_response *resp, const char *body, const char *unsub_id
 	}
 	if (!resolve_channel(who, cid)) { resp_error(resp, 400, "InvalidEntryException", "unknown channel"); return; }
 	char me[25];
-	if (!unsub_id && account_cid(me) && !strcmp(me, cid)) { /* YouTube ignores it, the app showed "subscribed" until a restart */
+	int have_me = account_cid(me);
+	{ buf m; buf_init(&m); buf_puts(&m, unsub_id ? "[core] unsubscribe " : "[core] subscribe "); buf_puts(&m, cid);
+	  buf_puts(&m, " (your channel: "); buf_puts(&m, have_me ? me : "unknown"); buf_putc(&m, ')'); ytc_log(m.p); buf_free(&m); }
+	if (!unsub_id && have_me && !strcmp(me, cid)) { /* YouTube ignores it, the app showed "subscribed" until a restart */
 		resp_error(resp, 400, "InvalidEntryException", "You can't subscribe to your own channel"); return;
 	}
 	buf b; buf_init(&b);
@@ -1082,6 +1085,7 @@ static int account_cid(char out[25]) {
 		cJSON_Delete(r);
 	}
 	if (out[0]) { strcpy(cid, out); strcpy(key, k); }
+	{ buf m; buf_init(&m); buf_puts(&m, "[core] your channel: "); buf_puts(&m, out[0] ? out : "not found"); ytc_log(m.p); buf_free(&m); }
 	return out[0] != 0;
 }
 
@@ -1165,6 +1169,39 @@ static void post_comment(ytc_response *resp, const char *vid, const char *body) 
 static void complaint(ytc_response *resp) {
 	/* YouTube has no public reporting endpoint for this client: accept it like the bridge server did */
 	simple_ok(resp, 201, "<entry xmlns='http://www.w3.org/2005/Atom'><id>tag:youtube.com,2008:complaint</id></entry>");
+}
+
+/* POST users/default/subscriptions/batch: the app unsubscribes this way */
+static void subscriptions_batch(ytc_response *resp, const char *body) {
+	if (!g_tok) { need_auth(resp); return; }
+	buf out; buf_init(&out);
+	buf_puts(&out, "<?xml version='1.0' encoding='UTF-8'?><feed "); buf_puts(&out, GD_NS); buf_putc(&out, '>');
+	const char *p = body ? body : "";
+	char done[40][25];
+	int nd = 0;
+	while ((p = strstr(p, "UC")) && nd < 40) {
+		int n = 0;
+		while (p[n] == '-' || p[n] == '_' || (p[n] >= '0' && p[n] <= '9') || (p[n] >= 'a' && p[n] <= 'z') || (p[n] >= 'A' && p[n] <= 'Z')) n++;
+		if (n != 24) { p += 2; continue; }
+		char cid[25]; memcpy(cid, p, 24); cid[24] = 0;
+		p += 24;
+		int dup = 0;
+		for (int i = 0; i < nd; i++) if (!strcmp(done[i], cid)) dup = 1;
+		if (dup) continue;
+		strcpy(done[nd++], cid);
+		buf b; buf_init(&b);
+		buf_puts(&b, "\"channelIds\":[\""); buf_puts(&b, cid); buf_puts(&b, "\"]");
+		int st = 0;
+		cJSON *r = it_call(CLIENT_TV, "subscription/unsubscribe", b.p, g_tok, &st);
+		cJSON_Delete(r);
+		buf_free(&b);
+		{ buf m; buf_init(&m); buf_puts(&m, "[core] unsubscribe "); buf_puts(&m, cid); buf_puts(&m, " (batch): HTTP "); buf_putll(&m, st); ytc_log(m.p); buf_free(&m); }
+		buf_puts(&out, "<entry><id>tag:youtube.com,2008:user:default:subscription:"); buf_puts(&out, cid);
+		buf_puts(&out, "</id><batch:operation type='delete'/><batch:status code='200' reason='Success'/></entry>");
+	}
+	if (!nd) ytc_log("[core] subscriptions batch: no channel ids in the request");
+	buf_puts(&out, "</feed>");
+	resp_xml(resp, 200, &out);
 }
 
 /* POST users/default/{favorites,watch_later}/batch: deletes */
@@ -1511,6 +1548,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		if (!strcmp(f, "subscriptions")) {
 			if (get && !s[5][0]) { if (!dry) subscriptions_list(resp, &u); return 1; }
 			if (!strcmp(method, "POST") && !s[5][0]) { if (!dry) subscribe(resp, body, 0); return 1; }
+			if (!strcmp(method, "POST") && !strcmp(s[5], "batch")) { if (!dry) subscriptions_batch(resp, body); return 1; }
 			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) subscribe(resp, body, s[5]); return 1; }
 		}
 		if (get && (!strcmp(f, "playlists") || !strcmp(f, "uploads")) && !s[5][0]) {
