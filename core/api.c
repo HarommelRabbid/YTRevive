@@ -1082,6 +1082,18 @@ static int account_cid(char out[25]) {
 		const cJSON *ai = jfind(r, "accountItem");
 		if (ai) first_channel_id(ai, out);
 		if (!out[0]) first_channel_id(r, out);
+		static int dumped;
+		if (!out[0] && r && !cl && !dumped++) { /* what YouTube says about the account (once per run) */
+			char *js = cJSON_PrintUnformatted(ai ? ai : r);
+			if (js) {
+				int n = (int)strlen(js);
+				for (int o = 0; o < n && o < 3000; o += 250) {
+					buf m; buf_init(&m); buf_puts(&m, "[core] account: "); buf_put(&m, js + o, n - o < 250 ? n - o : 250);
+					ytc_log(m.p); buf_free(&m);
+				}
+				ytc_free(js);
+			}
+		}
 		cJSON_Delete(r);
 	}
 	if (out[0]) { strcpy(cid, out); strcpy(key, k); }
