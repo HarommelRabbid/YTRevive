@@ -754,12 +754,13 @@ static void install_diag_hooks(void) {
 		hk_d_rapi = taiHookFunctionOffset(&ref_d_rapi, info.modid, 0, 0x2947b0, 1, hook_d_rapi);
 		hk_d_rjob = taiHookFunctionOffset(&ref_d_rjob, info.modid, 0, 0x294fa8, 1, hook_d_rjob);
 	}
-	static const struct { unsigned off; unsigned char b[6]; } R[5] = {
-		{0x295cf4, {0x10, 0xb5, 0x47, 0xf6, 0xc8, 0x51}}, {0x295d1e, {0x10, 0xb5, 0x47, 0xf6, 0xc8, 0x51}},
-		{0x294afc, {0x2d, 0xe9, 0xf0, 0x43, 0x87, 0xb0}}, {0x2960d0, {0x10, 0xb5, 0x82, 0xb0, 0x04, 0x9c}},
-		{0x2957f0, {0x2d, 0xe9, 0xb0, 0x4f, 0x88, 0xb0}},
+	/* n = bytes to compare: a movw right after the push holds a relocated address */
+	static const struct { unsigned off; int n; unsigned char b[6]; } R[5] = {
+		{0x295cf4, 2, {0x10, 0xb5}}, {0x295d1e, 2, {0x10, 0xb5}},
+		{0x294afc, 6, {0x2d, 0xe9, 0xf0, 0x43, 0x87, 0xb0}}, {0x2960d0, 6, {0x10, 0xb5, 0x82, 0xb0, 0x04, 0x9c}},
+		{0x2957f0, 6, {0x2d, 0xe9, 0xb0, 0x4f, 0x88, 0xb0}},
 	};
-	for (int i = 0; i < 5; i++) for (int k = 0; k < 6; k++) ok &= seg0[R[i].off + k] == R[i].b[k];
+	for (int i = 0; i < 5; i++) for (int k = 0; k < R[i].n; k++) ok &= seg0[R[i].off + k] == R[i].b[k];
 	if (ok) {
 		hk_r1 = taiHookFunctionOffset(&ref_r1, info.modid, 0, R[0].off, 1, hook_r1);
 		hk_r2 = taiHookFunctionOffset(&ref_r2, info.modid, 0, R[1].off, 1, hook_r2);
@@ -841,7 +842,7 @@ int module_start(SceSize args, void *argp) {
 
 	load_config();
 	parse_server();
-	log_printf("YTRevive 2.0.4 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
+	log_printf("YTRevive 2.0.5 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
