@@ -142,15 +142,28 @@ static void mlog(const char *fmt_a, const char *a, long long n) {
 }
 
 /* ------------------------------------------------------------------ upstream */
+/* set when googlevideo keeps refusing (401/403/429) during a build: the remaining
+ * fragment probes stop at once instead of each retrying (a failing build took 139 s) */
+static volatile int g_refused;
+
 static int fetch_range(mtrack *t, long long off, long long len, char **out, int *out_len) {
+	if (g_refused) return -403;
 	buf rng; buf_init(&rng);
 	buf_puts(&rng, "bytes="); buf_putll(&rng, off); buf_putc(&rng, '-'); buf_putll(&rng, off + len - 1);
 	ytc_header h[2] = {{"User-Agent", t->ua ? t->ua : it_vos_ua()}, {"Range", rng.p}};
-	int st = 0, r = -1;
-	for (int attempt = 0; attempt < 3; attempt++) {
+	int st = 0, r = -1, refusals = 0;
+	for (int attempt = 0; attempt < 4; attempt++) {
 		r = ytc_http("GET", t->url, h, 2, 0, 0, &st, out, out_len);
 		if (r >= 0 && (st == 206 || st == 200)) break;
-		if (r >= 0) { ytc_free(*out); *out = 0; if (st == 403 || st == 404) break; }
+		if (r >= 0) {
+			ytc_free(*out); *out = 0;
+			if (st == 404) break;
+			if (st == 401 || st == 403 || st == 429) {
+				/* googlevideo refuses bursts now and then: back off and ask again */
+				if (++refusals >= 3) { g_refused = 1; break; }
+				ytc_sleep_ms(1500 * refusals);
+			}
+		}
 		r = -1;
 	}
 	buf_free(&rng);
@@ -562,6 +575,7 @@ static ytc_media *build(const char *id, int hd) {
 
 /* m->t[0..1].url/itag/video are set; idx_end = last byte of each stream's sidx */
 static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *id, long long t0) {
+	g_refused = 0;
 	for (int ti = 0; ti < 2; ti++) {
 		mtrack *t = &m->t[ti];
 		char *d = 0;
@@ -579,7 +593,11 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 	int k = 0;
 	for (int ti = 0; ti < 2; ti++)
 		for (int i = 0; i < m->t[ti].nf; i++) { jobs[k].t = &m->t[ti]; jobs[k].f = &m->t[ti].f[i]; args[k] = &jobs[k]; k++; }
-	ytc_parallel(fetch_moof, args, total, ytc_cfg.net_conns > 0 ? ytc_cfg.net_conns : 3); /* the Vita's TLS budget */
+	/* 3 at a time: more parallel requests made googlevideo refuse (401/403) part-way */
+	ytc_parallel(fetch_moof, args, total, ytc_cfg.net_conns > 0 && ytc_cfg.net_conns < 3 ? ytc_cfg.net_conns : 3);
+	int refused = g_refused;
+	g_refused = 0; /* only stops this build's probes, never playback reads */
+	if (refused) mlog("googlevideo kept refusing this build's requests", 0, -1);
 	for (int i = 0; i < total; i++)
 		if (!jobs[i].f->ok) {
 			buf lb; buf_init(&lb);
