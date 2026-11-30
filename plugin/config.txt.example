@@ -31,3 +31,6 @@ ryd=1
 workers=4
 # Memory reserved for the built-in bridge, in MB (falls back to less if the app can't spare it)
 heap_mb=12
+# Where that memory comes from: main (the app's own memory), cdram (graphics memory) or phycont.
+# The app's video player needs main memory, so cdram/phycont leave it more room.
+heap_mem=main

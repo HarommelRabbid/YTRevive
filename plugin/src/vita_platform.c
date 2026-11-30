@@ -20,12 +20,41 @@ static int g_heap_size;
 static SceKernelLwMutexWork g_heap_mu __attribute__((aligned(8)));
 static SceKernelLwMutexWork g_core_mu __attribute__((aligned(8)));
 
-int vp_init(int heap_mb) {
+void vp_log_free_memory(const char *when) {
+	SceKernelFreeMemorySizeInfo fm;
+	sceClibMemset(&fm, 0, sizeof(fm));
+	fm.size = sizeof(fm);
+	if (sceKernelGetFreeMemorySize(&fm) < 0) return;
+	char m[160];
+	sceClibSnprintf(m, sizeof(m), "[mem] %s: free main %d KB, cdram %d KB, phycont %d KB", when, fm.size_user >> 10, fm.size_cdram >> 10,
+	                fm.size_phycont >> 10);
+	ytr_log(m);
+}
+
+/* kind: 0 = main memory (counts against the app's own budget), 1 = cdram, 2 = phycont */
+int vp_init(int heap_mb, int kind) {
+	static const unsigned int TYPES[3] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
+	                                      SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW};
+	static const char *const NAMES[3] = {"main", "cdram", "phycont"};
+	if (kind < 0 || kind > 2) kind = 0;
+	vp_log_free_memory("before the plugin heap");
 	for (int mb = heap_mb; mb >= 4 && g_heap_mb < 0; mb -= 2) {
-		g_heap_mb = sceKernelAllocMemBlock("ytr_heap", SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, mb << 20, NULL);
+		g_heap_mb = sceKernelAllocMemBlock("ytr_heap", TYPES[kind], mb << 20, NULL);
 		if (g_heap_mb >= 0) g_heap_size = mb << 20;
 	}
+	if (g_heap_mb < 0 && kind) { /* fall back to main memory */
+		char m[96];
+		sceClibSnprintf(m, sizeof(m), "[mem] no %s heap (%08x), using main memory", NAMES[kind], g_heap_mb);
+		ytr_log(m);
+		return vp_init(heap_mb, 0);
+	}
 	if (g_heap_mb < 0) return g_heap_mb;
+	{
+		char m[80];
+		sceClibSnprintf(m, sizeof(m), "[mem] plugin heap: %d MB of %s memory", g_heap_size >> 20, NAMES[kind]);
+		ytr_log(m);
+	}
+	vp_log_free_memory("after the plugin heap");
 	void *base = 0;
 	sceKernelGetMemBlockBase(g_heap_mb, &base);
 	g_ms = sceClibMspaceCreate(base, g_heap_size);

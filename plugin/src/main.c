@@ -21,7 +21,7 @@
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   play=1        play videos from the plugin (0 = from the server)
  *   region=US     region for feeds and search
- *   hd=1  ryd=1  workers=4  heap_mb=12
+ *   hd=1  ryd=1  workers=4  heap_mb=12  heap_mem=main (or cdram / phycont)
  *   rewrite_callback=1
  *   log=0
  */
@@ -64,6 +64,7 @@ static int g_log = 0;
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
 static int g_heap_mb = 12;
+static int g_heap_mem = 0; /* heap_mem=main|cdram|phycont */
 static void maybe_start_selftest(void);
 
 static void log_printf(const char *fmt, ...) {
@@ -152,6 +153,7 @@ static void load_config(void) {
 				else if (s_ieq_n(key, "play", 5)) ytc_cfg.play = (val[0] == '1');
 				else if (s_ieq_n(key, "enrich", 7)) ytc_cfg.enrich = (val[0] == '1');
 				else if (s_ieq_n(key, "workers", 8)) { int w = val[0] - '0'; if (w >= 1 && w <= 8) ytc_cfg.workers = w; }
+				else if (s_ieq_n(key, "heap_mem", 9)) g_heap_mem = s_ieq_n(val, "cdram", 5) ? 1 : s_ieq_n(val, "phycont", 7) ? 2 : 0;
 				else if (s_ieq_n(key, "heap_mb", 8)) {
 					int m = 0;
 					for (char *q = val; *q >= '0' && *q <= '9'; q++) m = m * 10 + (*q - '0');
@@ -372,7 +374,18 @@ static int hook_sceAppUtilCacheGetDevInfo(unsigned long long *total, unsigned lo
 	return ret;
 }
 
+/* Diagnostics (log=1): the app's own memory block allocations */
+static tai_hook_ref_t ref_memblock;
+static SceUID hk_memblock = -1;
+static SceUID hook_sceKernelAllocMemBlock(const char *name, SceKernelMemBlockType type, SceSize size, SceKernelAllocMemBlockOpt *opt) {
+	SceUID r = TAI_CONTINUE(SceUID, ref_memblock, name, type, size, opt);
+	log_printf("[mem] app AllocMemBlock %s type %08x %u KB -> %08x", name ? name : "?", (unsigned)type, (unsigned)(size >> 10), r);
+	if (r < 0) vp_log_free_memory("after the failed allocation");
+	return r;
+}
+
 static void install_cache_hooks(void) {
+	if (g_log) hk_memblock = taiHookFunctionImport(&ref_memblock, TAI_MAIN_MODULE, 0x37FE725A, 0xB9D5EBDE, hook_sceKernelAllocMemBlock);
 	hk_devinfo = taiHookFunctionImport(&ref_devinfo, TAI_MAIN_MODULE, NID_LIB_SCEAPPUTILCACHE, NID_sceAppUtilCacheGetDevInfo, hook_sceAppUtilCacheGetDevInfo);
 	hk_open = taiHookFunctionImport(&ref_open, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoOpen, hook_sceIoOpen);
 	hk_remove = taiHookFunctionImport(&ref_remove, TAI_MAIN_MODULE, NID_LIB_SCELIBKERNEL, NID_sceIoRemove, hook_sceIoRemove);
@@ -593,7 +606,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.8 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.9 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
@@ -620,6 +633,7 @@ int module_start(SceSize args, void *argp) {
 }
 
 int module_stop(SceSize args, void *argp) {
+	if (hk_memblock >= 0) taiHookRelease(hk_memblock, ref_memblock);
 	if (hk_d_check >= 0) taiHookRelease(hk_d_check, ref_d_check);
 	if (hk_d_info >= 0) taiHookRelease(hk_d_info, ref_d_info);
 	if (hk_d_state >= 0) taiHookRelease(hk_d_state, ref_d_state);

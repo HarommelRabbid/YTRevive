@@ -33,7 +33,7 @@ static volatile int g_core_state; /* 0 = not started, 1 = starting, 2 = ready */
 static int core_ready(void) {
 	if (g_core_state == 2) return 1;
 	if (!__sync_bool_compare_and_swap(&g_core_state, 0, 1)) return 0; /* another thread is starting it: forward this one */
-	int mb = vp_init(g_heap_mb);
+	int mb = vp_init(g_heap_mb, g_heap_mem);
 	if (mb < 0) {
 		log_printf("[core] cannot allocate a heap (%08x): sending everything to the server", mb);
 		g_core = 0;
