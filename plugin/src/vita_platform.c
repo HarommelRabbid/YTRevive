@@ -344,6 +344,10 @@ static struct { char origin[96]; int conn; int busy; unsigned int last_ms; } g_c
  * thread: feed requests and their metadata lookups queued in front of the video's
  * reads and the player ran dry. */
 volatile int g_media_streams;
+/* Reused TLS keep-alive connections kept failing (0x80431075), one retry each: a
+ * long video's 344 fragment headers took 63 s. After the first such failure every
+ * request gets a fresh connection. */
+static volatile int g_no_reuse;
 static volatile SceUID g_media_tid = -1;
 
 static unsigned int ms_now(void) { return sceKernelGetProcessTimeLow() / 1000; }
@@ -415,7 +419,7 @@ static void conn_release(int slot, int conn, int broken) {
 static int http_once(const char *method, const char *url, const ytc_header *hdrs, int nhdrs, const char *body, int body_len,
                      int *status, char **out, int *out_len, int fresh, int *reused) {
 	int conn = 0;
-	int slot = conn_acquire(url, &conn, fresh, reused);
+	int slot = conn_acquire(url, &conn, fresh || g_no_reuse, reused);
 	if (conn <= 0) { conn_release(slot, 0, 1); return conn ? conn : -1; }
 	int m = !strcmp(method, "POST") ? 1 : !strcmp(method, "HEAD") ? 2 : 0;
 	int req = H.req(conn, m, url, (unsigned long long)(body ? body_len : 0));
@@ -462,6 +466,7 @@ int ytc_http(const char *method, const char *url, const ytc_header *hdrs, int nh
 		sceClibSnprintf(m, sizeof(m), "[core] http %08x (%s), retrying: %.100s", r, reused ? "reused" : "new", url);
 		ytr_log(m);
 		H.https_disable(1);
+		if (reused && !g_no_reuse && r == (int)0x80431075) { g_no_reuse = 1; ytr_log("[core] reused connections fail: new connection per request from now on"); }
 		if (r == (int)0x80435022 || r == (int)0x80431075) { /* SSL pool exhausted: give idle connections back, let it settle */
 			if (r == (int)0x80435022 && ytc_cfg.net_conns > 3) { /* and use one connection fewer from now on */
 				ytc_cfg.net_conns--;

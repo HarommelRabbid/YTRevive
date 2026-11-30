@@ -8,9 +8,6 @@ log=0
 # 1 = keep the player's video download (pdl_cache.mp4) in ux0:data/ytrevive/ instead of the app's small
 #     cache partition, so videos of any size can play (recommended)
 redirect_cache=1
-# 1 = run a one-time self-test that checks whether this Vita can talk to YouTube directly
-#     (results in ux0:data/ytrevive/log.txt; turns logging on)
-selftest=0
 
 # --- 1.5: built-in bridge -------------------------------------------------------------------
 # 1 = feeds, search, related videos, comments and channel pages are answered by the plugin itself,

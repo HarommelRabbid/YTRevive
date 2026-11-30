@@ -571,10 +571,8 @@ static void avatar_url(const char *src, buf *out) {
 	if (!p) return;
 	const char *eq = strrchr(p, '=');
 	int pl = eq ? (int)(eq - p) : (int)strlen(p);
-	if (strstr(p, "/ytc/")) {
-		if (!ytc_cfg.server[0]) return;
-		buf_puts(out, ytc_cfg.server); buf_puts(out, "/yt3");
-	} else buf_puts(out, "http://yt3.ggpht.com");
+	if (strstr(p, "/ytc/")) buf_puts(out, YTC_MEDIA_ORIGIN "/yt3"); /* fetched over HTTPS by avatar_proxy() */
+	else buf_puts(out, "http://yt3.ggpht.com");
 	buf_put(out, p, pl);
 	buf_puts(out, "=s176-c-k-c0x00ffffff-no-rj");
 }
@@ -608,6 +606,23 @@ static void channel_info(const char *cid, gd_channel *c) {
 			}
 			if (x->child && sp < 96) stack[sp++] = x;
 		}
+	}
+	/* views (and exact counts) are only in the "about" panel: the header's continuation */
+	const cJSON *cc = jfind(J(r, "header"), "continuationCommand");
+	const char *tok = jstr(cc, "token");
+	if (tok) {
+		buf b; buf_init(&b);
+		buf_puts(&b, "\"continuation\":"); json_escape(&b, tok);
+		cJSON *a = it_call(CLIENT_WEB, "browse", b.p, 0, 0);
+		buf_free(&b);
+		const cJSON *ab = jfind(a, "aboutChannelViewModel");
+		const char *v = jstr(ab, "viewCountText");
+		if (v) c->views = parse_count(v);
+		const char *sc = jstr(ab, "subscriberCountText");
+		if (sc && !c->subscribers) c->subscribers = parse_count(sc);
+		const char *vc = jstr(ab, "videoCountText");
+		if (vc && !c->videos) c->videos = parse_count(vc);
+		cJSON_Delete(a);
 	}
 	if (c->name) remember_name(c->name, cid);
 	cJSON_Delete(r);
@@ -775,7 +790,7 @@ static void account_profile(ytc_response *resp) {
 		gd_channel ci;
 		channel_info(c.channel_id, &ci);
 		c.description = ci.description; ci.description = 0;
-		c.subscribers = ci.subscribers; c.videos = ci.videos;
+		c.subscribers = ci.subscribers; c.videos = ci.videos; c.views = ci.views;
 		if (!name && ci.name) { name = ci.name; ci.name = 0; }
 		if (!photo && ci.avatar) { photo = ci.avatar; ci.avatar = 0; }
 		channel_free(&ci);
@@ -1043,6 +1058,141 @@ static void edit_list(ytc_response *resp, const char *list, const char *body, co
 	video_free(&v);
 }
 
+/* the signed-in account's channel id (cached per token) */
+static int account_cid(char out[25]) {
+	static char key[12], cid[25];
+	char k[12];
+	tok_key(k);
+	if (cid[0] && !strcmp(key, k)) { strcpy(out, cid); return 1; }
+	out[0] = 0;
+	for (int cl = 0; cl < 2 && !out[0]; cl++) {
+		cJSON *r = it_call(cl ? CLIENT_WEB : CLIENT_TV, "account/accounts_list", "", g_tok, 0);
+		const cJSON *ai = jfind(r, "accountItem");
+		if (ai) first_channel_id(ai, out);
+		if (!out[0]) first_channel_id(r, out);
+		cJSON_Delete(r);
+	}
+	if (out[0]) { strcpy(cid, out); strcpy(key, k); }
+	return out[0] != 0;
+}
+
+/* <content ...>text</content> of the app's Atom entry, XML entities decoded */
+static char *atom_content(const char *body) {
+	const char *p = body ? strstr(body, "<content") : 0;
+	if (!p || !(p = strchr(p, '>'))) return 0;
+	p++;
+	const char *e = strstr(p, "</content>");
+	if (!e) return 0;
+	buf b; buf_init(&b);
+	while (p < e) {
+		if (*p == '&') {
+			static const struct { const char *ent; char c; } E[] = {{"&amp;", '&'}, {"&lt;", '<'}, {"&gt;", '>'}, {"&quot;", '"'}, {"&apos;", '\''}};
+			int done = 0;
+			for (int i = 0; i < 5 && !done; i++) { int n = (int)strlen(E[i].ent); if (!strncmp(p, E[i].ent, n)) { buf_putc(&b, E[i].c); p += n; done = 1; } }
+			if (done) continue;
+		}
+		buf_putc(&b, *p++);
+	}
+	return buf_take(&b);
+}
+
+static void post_comment(ytc_response *resp, const char *vid, const char *body) {
+	if (!g_tok) { need_auth(resp); return; }
+	char *msg = atom_content(body);
+	if (!msg || !*msg) { ytc_free(msg); resp_error(resp, 400, "InvalidEntryException", "empty comment"); return; }
+	/* the comment section's token, then its first page as this user: it carries createCommentParams */
+	cJSON *r = it_next_mask(vid, "contents.twoColumnWatchNextResults.results.results.contents.itemSectionRenderer");
+	tokctx t = {0};
+	jfind_all(r, "itemSectionRenderer", find_comment_section, &t);
+	char *ctok = t.tok ? ytc_strdup(t.tok) : 0;
+	cJSON_Delete(r);
+	char *params = 0;
+	if (ctok) {
+		buf b; buf_init(&b);
+		buf_puts(&b, "\"continuation\":"); json_escape(&b, ctok);
+		r = it_call(CLIENT_WEB, "next", b.p, g_tok, 0);
+		buf_free(&b);
+		const char *cp = jstr(jfind(r, "createCommentEndpoint"), "createCommentParams");
+		if (cp) params = ytc_strdup(cp);
+		cJSON_Delete(r);
+	}
+	ytc_free(ctok);
+	if (!params) { ytc_free(msg); resp_error(resp, 403, "ServiceForbiddenException", "Commenting is not available for this account or video"); return; }
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"commentText\":"); json_escape(&b, msg); buf_puts(&b, ",\"createCommentParams\":"); json_escape(&b, params);
+	int st = 0;
+	r = it_call(CLIENT_WEB, "comment/create_comment", b.p, g_tok, &st);
+	buf_free(&b);
+	ytc_free(params);
+	cJSON_Delete(r);
+	if (st == 401) { ytc_free(msg); need_auth(resp); return; }
+	if (st != 200) { ytc_free(msg); resp_error(resp, 403, "ServiceForbiddenException", "YouTube refused the comment"); return; }
+	for (int i = 0; i < 3; i++) if (!strcmp(g_comments[i].vid, vid)) clist_clear(&g_comments[i]); /* show it on reload */
+	gd_comment c;
+	memset(&c, 0, sizeof(c));
+	c.id = ytc_strdup("new");
+	c.text = msg;
+	c.author = ytc_strdup("You");
+	c.published = ytc_now();
+	buf x; buf_init(&x);
+	gd_comment_entry(&x, &c, vid);
+	buf y; buf_init(&y);
+	buf_puts(&y, "<?xml version='1.0' encoding='UTF-8'?><entry "); buf_puts(&y, GD_NS); buf_putc(&y, '>');
+	buf_puts(&y, x.p + 7); /* after "<entry>" */
+	resp_xml(resp, 201, &y);
+	buf_free(&x);
+	ytc_free(c.id); ytc_free(c.text); ytc_free(c.author);
+}
+
+static void complaint(ytc_response *resp) {
+	/* YouTube has no public reporting endpoint for this client: accept it like the bridge server did */
+	simple_ok(resp, 201, "<entry xmlns='http://www.w3.org/2005/Atom'><id>tag:youtube.com,2008:complaint</id></entry>");
+}
+
+/* POST users/default/{favorites,watch_later}/batch: deletes */
+static void list_batch(ytc_response *resp, const char *list, const char *body) {
+	if (!g_tok) { need_auth(resp); return; }
+	buf out; buf_init(&out);
+	buf_puts(&out, "<?xml version='1.0' encoding='UTF-8'?><feed "); buf_puts(&out, GD_NS); buf_putc(&out, '>');
+	const char *p = body ? body : "";
+	char done[40][12];
+	int nd = 0;
+	while ((p = strpbrk(p, ":/")) && nd < 40) {
+		p++;
+		int n = 0;
+		while (p[n] && (p[n] == '-' || p[n] == '_' || (p[n] >= '0' && p[n] <= '9') || (p[n] >= 'a' && p[n] <= 'z') || (p[n] >= 'A' && p[n] <= 'Z'))) n++;
+		if (n != 11 || (p[n] && p[n] != '<' && p[n] != '?' && p[n] != '\'' && p[n] != '"')) continue;
+		char id[12]; memcpy(id, p, 11); id[11] = 0;
+		int dup = 0;
+		for (int i = 0; i < nd; i++) if (!strcmp(done[i], id)) dup = 1;
+		if (dup) continue;
+		strcpy(done[nd++], id);
+		ytc_response r; memset(&r, 0, sizeof(r));
+		edit_list(&r, list, 0, id);
+		ytc_response_free(&r);
+		buf_puts(&out, "<entry><id>tag:youtube.com,2008:favorite:"); buf_puts(&out, id);
+		buf_puts(&out, "</id><batch:status code='200'/></entry>");
+	}
+	buf_puts(&out, "</feed>");
+	resp_xml(resp, 200, &out);
+}
+
+/* GET /yt3/...: auto-generated avatars are HTTPS-only, the app fetches over HTTP */
+static void avatar_proxy(ytc_response *resp, const char *path) {
+	buf u; buf_init(&u);
+	buf_puts(&u, "https://yt3.ggpht.com"); buf_puts(&u, path + 4);
+	char *out = 0;
+	int n = 0, st = 0;
+	int r = ytc_http("GET", u.p, 0, 0, 0, 0, &st, &out, &n);
+	buf_free(&u);
+	resp->handled = 1;
+	if (r < 0 || st != 200) { ytc_free(out); resp->status = 404; resp->content_type = "text/plain"; resp->body = ytc_strdup(""); return; }
+	resp->status = 200;
+	resp->content_type = "image/jpeg";
+	resp->body = out;
+	resp->body_len = n;
+}
+
 char g_app_region[3];
 /* ------------------------------------------------------------------ dispatcher */
 static int seg(const char *path, int idx, char *out, int max) { /* idx-th path segment */
@@ -1099,6 +1249,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		return 1;
 	}
 	if (get && !strcmp(u.path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
+	if ((get || !strcmp(method, "HEAD")) && !strcmp(s[0], "yt3") && s[1][0]) { if (!dry) avatar_proxy(resp, u.path); return 1; }
 	/* sign-in (auth.c) */
 	if (get && !strcmp(u.path, "/signin/start")) { if (!dry) auth_start(resp); return 1; }
 	if (get && !strcmp(u.path, "/signin/poll")) {
@@ -1153,6 +1304,8 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			if (!strcmp(s[4], "comments")) { if (!dry) comments_feed(resp, &u, s[3]); return 1; }
 		}
 		if (strlen(s[3]) == 11 && !strcmp(s[4], "ratings") && !strcmp(method, "POST")) { if (!dry) rate_video(resp, s[3], body); return 1; }
+		if (strlen(s[3]) == 11 && !strcmp(s[4], "comments") && !s[5][0] && !strcmp(method, "POST")) { if (!dry) post_comment(resp, s[3], body); return 1; }
+		if (strlen(s[3]) == 11 && !strcmp(s[4], "complaints") && !strcmp(method, "POST")) { if (!dry) complaint(resp); return 1; }
 		return 0; /* complaints, posting comments -> forwarded */
 	}
 	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && get) {
@@ -1180,6 +1333,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		if ((!strcmp(f, "favorites") || !strcmp(f, "watch_later"))) {
 			const char *list = f[0] == 'f' ? "LL" : "WL";
 			if (!strcmp(method, "POST") && !s[5][0]) { if (!dry) edit_list(resp, list, body, 0); return 1; }
+			if (!strcmp(method, "POST") && !strcmp(s[5], "batch")) { if (!dry) list_batch(resp, list, body); return 1; }
 			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) edit_list(resp, list, body, s[5]); return 1; }
 		}
 		if (!strcmp(f, "subscriptions")) {
@@ -1187,11 +1341,19 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			if (!strcmp(method, "POST") && !s[5][0]) { if (!dry) subscribe(resp, body, 0); return 1; }
 			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) subscribe(resp, body, s[5]); return 1; }
 		}
-		if (get && (!strcmp(f, "playlists") || !strcmp(f, "uploads") || !strcmp(f, "events")) && !s[5][0]) {
+		if (get && (!strcmp(f, "playlists") || !strcmp(f, "uploads")) && !s[5][0]) {
 			if (dry) return 1;
-			empty_feed(resp, &u, !strcmp(f, "playlists") ? "playlistLink" : "video");
+			char cid[25];
+			if (!g_tok) { need_auth(resp); return 1; }
+			if (!account_cid(cid)) { empty_feed(resp, &u, f[0] == 'p' ? "playlistLink" : "video"); return 1; }
+			if (f[0] == 'p') playlists_feed(resp, &u, cid);
+			else {
+				char key[64] = "uploads:"; strcat(key, cid);
+				render_page(resp, &u, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
+			}
 			return 1;
 		}
+		if (get && !strcmp(f, "events") && !s[5][0]) { if (!dry) empty_feed(resp, &u, "video"); return 1; }
 		return 0;
 	}
 	if (!strcmp(s[2], "users") && s[3][0] && strcmp(s[3], "default") && get &&

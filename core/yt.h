@@ -53,6 +53,8 @@ char *continuation_token(const cJSON *root);              /* malloc'd or NULL */
 void enrich(vlist *l);                                     /* fills metadata in place (parallel) */
 void meta_get(const char *id, ytc_video *out);             /* enriched copy for one id */
 
+void json_escape(buf *b, const char *s);                 /* quoted JSON string */
+
 /* auth.c */
 void auth_start(ytc_response *resp);
 void auth_token(ytc_response *resp, const char *body);

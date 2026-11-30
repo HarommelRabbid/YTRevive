@@ -218,7 +218,8 @@ void gd_profile_entry(buf *b, const gd_channel *c) {
 	buf_puts(b, "<gd:feedLink rel='http://gdata.youtube.com/schemas/2007#user.uploads' href='" GDATA "/feeds/api/users/"); buf_xml(b, uid);
 	buf_puts(b, "/uploads?v=2' countHint='"); buf_putll(b, c->videos); buf_puts(b, "'/>");
 	buf_puts(b, "<yt:statistics lastWebAccess='"); gd_iso(b, ytc_now()); buf_puts(b, "' subscriberCount='"); buf_putll(b, c->subscribers);
-	buf_puts(b, "' videoWatchCount='0' viewCount='0' totalUploadViews='0'/>");
+	buf_puts(b, "' videoWatchCount='0' viewCount='"); buf_putll(b, c->views);
+	buf_puts(b, "' totalUploadViews='"); buf_putll(b, c->views); buf_puts(b, "'/>");
 	buf_puts(b, "<media:thumbnail url='"); buf_xml(b, c->avatar); buf_puts(b, "'/>");
 	buf_puts(b, "<yt:username"); attr(b, "display", name); buf_putc(b, '>'); buf_xml(b, uid); buf_puts(b, "</yt:username>");
 	buf_puts(b, "</entry>");
@@ -291,7 +292,7 @@ void gd_channel_entry(buf *b, const gd_channel *c) {
 	tag(b, "yt:channelId", c->channel_id);
 	buf_puts(b, "<gd:feedLink rel='http://gdata.youtube.com/schemas/2007#user.uploads' href='" GDATA "/feeds/api/users/"); buf_xml(b, uid);
 	buf_puts(b, "/uploads?v=2' countHint='"); buf_putll(b, c->videos); buf_puts(b, "'/>");
-	buf_puts(b, "<yt:channelStatistics subscriberCount='"); buf_putll(b, c->subscribers); buf_puts(b, "' viewCount='0'/>");
+	buf_puts(b, "<yt:channelStatistics subscriberCount='"); buf_putll(b, c->subscribers); buf_puts(b, "' viewCount='"); buf_putll(b, c->views); buf_puts(b, "'/>");
 	buf_puts(b, "<media:thumbnail url='"); buf_xml(b, c->avatar); buf_puts(b, "'/>");
 	buf_puts(b, "<media:group><media:thumbnail url='"); buf_xml(b, c->avatar); buf_puts(b, "' height='88' width='88'/></media:group>");
 	buf_puts(b, "</entry>");

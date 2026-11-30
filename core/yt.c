@@ -203,7 +203,7 @@ cJSON *it_search(const char *q, const char *params, const char *gl);
 /* the player endpoints answer {} without visitorData; any response hands one out */
 void it_ensure_visitor(void) { if (!g_visitor[0]) cJSON_Delete(it_search("music", 0, 0)); }
 
-static void json_escape(buf *b, const char *s) {
+void json_escape(buf *b, const char *s) {
 	buf_putc(b, '"');
 	for (const unsigned char *p = (const unsigned char *)s; p && *p; p++) {
 		if (*p == '"' || *p == '\\') { buf_putc(b, '\\'); buf_putc(b, (char)*p); }

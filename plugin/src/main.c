@@ -27,6 +27,8 @@
  *   log=0
  */
 #include <psp2/kernel/modulemgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
 #include <psp2/kernel/clib.h>
 #include <psp2/io/fcntl.h>
 #include <psp2/io/devctl.h>
@@ -37,6 +39,8 @@
 #include <psp2/kernel/processmgr.h>
 #include "../../core/ytc.h"
 #include <psp2/kernel/modulemgr.h>
+#include <psp2/kernel/sysmem.h>
+#include <psp2/kernel/threadmgr.h>
 /* memcpy/memset and the rest of the tiny libc live in minilibc.c */
 
 #define CONFIG_PATH "ux0:data/ytrevive/config.txt"
@@ -65,10 +69,8 @@ static int g_log = 0;
 static int g_ssl_extra_kb = 192;
 static int g_signin_plugin = 1; /* sign in without the server (config signin=plugin|server) */ /* SceSsl pool on top of the app's (config ssl_extra_kb) */
 static int g_redirect_cache = 1;
-static int g_selftest = 0;
 static int g_heap_mb = 10;
 static int g_heap_mem = 3; /* heap_mem=auto|main|cdram|phycont */
-static void maybe_start_selftest(void);
 
 static void log_printf(const char *fmt, ...) {
 	if (!g_log) return;
@@ -150,7 +152,6 @@ static void load_config(void) {
 				else if (s_ieq_n(key, "rewrite_callback", 17)) g_rewrite_cb = (val[0] == '1');
 				else if (s_ieq_n(key, "log", 4)) g_log = (val[0] == '1');
 				else if (s_ieq_n(key, "redirect_cache", 15)) g_redirect_cache = (val[0] == '1');
-				else if (s_ieq_n(key, "selftest", 9)) g_selftest = (val[0] == '1');
 				else if (s_ieq_n(key, "core", 5)) g_core_cfg = (val[0] == '1');
 				else if (s_ieq_n(key, "hd", 3)) ytc_cfg.hd = (val[0] == '1');
 				else if (s_ieq_n(key, "ryd", 4)) ytc_cfg.ryd = (val[0] == '1');
@@ -265,7 +266,6 @@ static int hook_sceHttpSendRequest(int reqId, const void *data, unsigned int siz
 static int hook_sceHttpCreateConnection(int tmplId, const char *serverName, const char *scheme, unsigned short port, int enableKeepalive) {
 	if (serverName && host_is_redirected(serverName, s_len(serverName))) {
 		log_printf("[http] connection %s://%s:%u -> %s:%u", scheme ? scheme : "?", serverName, port, g_host, g_port);
-		maybe_start_selftest();
 		int r = TAI_CONTINUE(int, ref_conn, tmplId, g_host, s_starts(g_server, "https://") ? "https" : "http", g_port, enableKeepalive);
 		conn_map_put(r, scheme, serverName, port, 0);
 		return r;
@@ -276,7 +276,6 @@ static int hook_sceHttpCreateConnection(int tmplId, const char *serverName, cons
 	return r;
 }
 
-#include "selftest.h"
 
 /* Layout recovered from the app (FUN_812818c2): 0x18 bytes, mode = 1 */
 typedef struct BrowserCBParam {
@@ -305,19 +304,22 @@ const char *auth_client_id(void); /* core/auth.c */
  * length): only characters a URL can't carry are escaped. */
 static int short_data_url(const char *code, const char *cb, const char *sid, int with_script) {
 	static char html[1600];
-	int n = sceClibSnprintf(html, sizeof(html),
-	    "<title>YouTube sign in</title><h1>Code: %s</h1><p>On a phone or computer go to youtube.com/activate, enter the code "
-	    "and allow access. Then <a href=\"%s?code=%s\">continue</a>.</p>", code, cb, sid);
-	/* Optional: the page asks Google itself every 5 s and continues on its own once
-	 * access is allowed, handing the refresh token over in the code (RT.<token>). */
-	if (with_script && g_si_dcode[0])
-		sceClibSnprintf(html + n, sizeof(html) - n,
-		    "<p id=s></p><script>function p(){var x=new XMLHttpRequest();x.open('POST','https://oauth2.googleapis.com/token');"
-		    "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');x.onload=function(){var j={};try{j=JSON.parse(x.responseText)}catch(e){}"
-		    "if(j.refresh_token)location.href='%s?code=RT.'+encodeURIComponent(j.refresh_token);else setTimeout(p,5000)};"
-		    "x.onerror=function(){document.getElementById('s').innerHTML='(tap continue when done)'};"
-		    "x.send('%s&device_code=%s&grant_type=urn:ietf:params:oauth:grant-type:device_code')}setTimeout(p,5000)</script>",
-		    cb, auth_client_id(), g_si_dcode);
+	int n;
+	if (!with_script || !g_si_dcode[0])
+		n = sceClibSnprintf(html, sizeof(html),
+		    "<title>YouTube sign in</title><h1>Code: %s</h1><p>On a phone or computer go to youtube.com/activate, enter the code "
+		    "and allow access. Then <a href=\"%s?code=%s\">continue</a>.</p>", code, cb, sid);
+	else /* the page asks Google itself every 5 s and continues on its own, passing the
+	      * refresh token in the code (RT.<token>); kept short: the browser refuses
+	      * data: URLs over about 1 KB (1151 bytes failed with 0x80100600) */
+		n = sceClibSnprintf(html, sizeof(html),
+		    "<title>YouTube sign in</title><h1>Code: %s</h1><p>Enter it at youtube.com/activate. "
+		    "<a href=\"%s?code=%s\">Continue</a></p><script>function p(){var x=new XMLHttpRequest;"
+		    "x.open('POST','https://oauth2.googleapis.com/token');x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');"
+		    "x.onload=function(){var t=x.responseText.match(/refresh_token.:..([^\"]+)/);t?location='%s?code=RT.'+t[1]:setTimeout(p,5e3)};"
+		    "x.send('%s&device_code=%s&grant_type=urn:ietf:params:oauth:grant-type:device_code')}setTimeout(p,5e3)</script>",
+		    code, cb, sid, cb, auth_client_id(), g_si_dcode);
+	(void)n;
 	static const char hex[] = "0123456789ABCDEF";
 	int pos = 0;
 	if (!append_raw(g_signin_data, &pos, sizeof(g_signin_data), "data:text/html,")) return 0;
@@ -781,9 +783,8 @@ int module_start(SceSize args, void *argp) {
 	if (sceClibStrncmp(info.name, APP_MODULE_NAME, sizeof(info.name)) != 0) return SCE_KERNEL_START_NO_RESIDENT;
 
 	load_config();
-	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.8.6 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.8.7 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

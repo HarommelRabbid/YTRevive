@@ -23,6 +23,10 @@ int strncmp(const char *a, const char *b, size_t n) {
 	}
 	return 0;
 }
+char *strpbrk(const char *s, const char *accept) {
+	for (; *s; s++) for (const char *a = accept; *a; a++) if (*s == *a) return (char *)s;
+	return 0;
+}
 char *strchr(const char *s, int c) {
 	for (;; s++) { if (*s == (char)c) return (char *)s; if (!*s) return 0; }
 }

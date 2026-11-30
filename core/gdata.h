@@ -3,7 +3,7 @@
 #include "yt.h"
 
 typedef struct { char *id, *text, *author; char channel_id[25]; long long published, likes, replies; } gd_comment;
-typedef struct { char channel_id[25]; char *name, *description, *avatar; long long subscribers, videos; } gd_channel;
+typedef struct { char channel_id[25]; char *name, *description, *avatar; long long subscribers, videos, views; } gd_channel;
 typedef struct { char *id, *title; char channel_id[25]; char thumb_video[12]; long long count; } gd_playlist;
 
 extern const char *GD_NS;
