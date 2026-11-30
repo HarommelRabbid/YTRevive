@@ -297,21 +297,33 @@ static char g_callback_url[256];
  * the core answers once the user has approved on youtube.com/activate. */
 #include "signin_srv.h"
 static char g_signin_page[64];
-static char g_signin_data[1024];
+static char g_signin_data[2048];
+static char g_si_dcode[200];
+const char *auth_client_id(void); /* core/auth.c */
 
 /* A short data: URL (1.8.0's 1.4 KB one was refused with 0x80100600; maybe for its
  * length): only characters a URL can't carry are escaped. */
-static int short_data_url(const char *code, const char *cb, const char *sid) {
-	char html[512];
-	sceClibSnprintf(html, sizeof(html),
+static int short_data_url(const char *code, const char *cb, const char *sid, int with_script) {
+	static char html[1600];
+	int n = sceClibSnprintf(html, sizeof(html),
 	    "<title>YouTube sign in</title><h1>Code: %s</h1><p>On a phone or computer go to youtube.com/activate, enter the code "
 	    "and allow access. Then <a href=\"%s?code=%s\">continue</a>.</p>", code, cb, sid);
+	/* Optional: the page asks Google itself every 5 s and continues on its own once
+	 * access is allowed, handing the refresh token over in the code (RT.<token>). */
+	if (with_script && g_si_dcode[0])
+		sceClibSnprintf(html + n, sizeof(html) - n,
+		    "<p id=s></p><script>function p(){var x=new XMLHttpRequest();x.open('POST','https://oauth2.googleapis.com/token');"
+		    "x.setRequestHeader('Content-Type','application/x-www-form-urlencoded');x.onload=function(){var j={};try{j=JSON.parse(x.responseText)}catch(e){}"
+		    "if(j.refresh_token)location.href='%s?code=RT.'+encodeURIComponent(j.refresh_token);else setTimeout(p,5000)};"
+		    "x.onerror=function(){document.getElementById('s').innerHTML='(tap continue when done)'};"
+		    "x.send('%s&device_code=%s&grant_type=urn:ietf:params:oauth:grant-type:device_code')}setTimeout(p,5000)</script>",
+		    cb, auth_client_id(), g_si_dcode);
 	static const char hex[] = "0123456789ABCDEF";
 	int pos = 0;
 	if (!append_raw(g_signin_data, &pos, sizeof(g_signin_data), "data:text/html,")) return 0;
 	for (const unsigned char *q = (const unsigned char *)html; *q; q++) {
 		if (pos + 4 >= (int)sizeof(g_signin_data)) return 0;
-		int keep = (*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9') || s_contains("-_.~:/=,;!()*@<>", (char[2]){(char)*q, 0});
+		int keep = *q > 0x20 && *q < 0x7F && *q != '%' && *q != '#' && *q != '"' && *q != '\\';
 		if (keep) g_signin_data[pos++] = (char)*q;
 		else { g_signin_data[pos++] = '%'; g_signin_data[pos++] = hex[*q >> 4]; g_signin_data[pos++] = hex[*q & 15]; }
 	}
@@ -324,11 +336,13 @@ static int signin_page(BrowserCBParam *param, BrowserCBParam *np) {
 	sceClibMemset(&r, 0, sizeof(r));
 	vp_handle("GET", "http://" YTC_MEDIA_HOST "/signin/start", 0, 0, 0, 0, &r);
 	char sid[24] = "", code[24] = "", vurl[96] = "";
+	static char dcode[200];
+	dcode[0] = 0;
 	if (r.status == 200 && r.body) {
 		const char *p = r.body;
-		char *outs[3] = {sid, code, vurl};
-		int caps[3] = {sizeof(sid), sizeof(code), sizeof(vurl)};
-		for (int k = 0; k < 3; k++) {
+		char *outs[4] = {sid, code, vurl, dcode};
+		int caps[4] = {sizeof(sid), sizeof(code), sizeof(vurl), sizeof(dcode)};
+		for (int k = 0; k < 4; k++) {
 			int n = 0;
 			while (*p && *p != '\n' && n < caps[k] - 1) outs[k][n++] = *p++;
 			outs[k][n] = 0;
@@ -343,6 +357,7 @@ static int signin_page(BrowserCBParam *param, BrowserCBParam *np) {
 	s_copy(g_si_code, code[0] ? code : "(unavailable)", sizeof(g_si_code));
 	s_copy(g_si_vurl, vurl[0] ? vurl : "google.com/device", sizeof(g_si_vurl));
 	s_copy(g_si_cb, cb, sizeof(g_si_cb));
+	s_copy(g_si_dcode, dcode, sizeof(g_si_dcode));
 	const char *page = signin_server_url();
 	if (!page) { log_printf("[browser] sign-in page server did not start"); return 0; }
 	int pos = s_len(page);
@@ -360,13 +375,14 @@ static int hook_launch_browser(BrowserCBParam *param) {
 		BrowserCBParam np;
 		if (signin_page(param, &np)) {
 			/* first a short data: page (no server needed), then the page server */
-			int dl = g_si_sid[0] ? short_data_url(g_si_code, g_si_cb, g_si_sid) : 0;
-			if (dl > 0) {
+			for (int with_script = 1; with_script >= 0 && g_si_sid[0]; with_script--) {
+				int dl = short_data_url(g_si_code, g_si_cb, g_si_sid, with_script);
+				if (dl <= 0) continue;
 				BrowserCBParam dp = np;
 				dp.url = g_signin_data;
 				dp.url_len = (unsigned)dl;
 				int r = TAI_CONTINUE(int, ref_browser, &dp);
-				log_printf("[browser] data: page (%d bytes) -> %08x", dl, r);
+				log_printf("[browser] data: page%s (%d bytes) -> %08x", with_script ? " with auto-continue" : "", dl, r);
 				if (r >= 0) return r;
 			}
 			int r = TAI_CONTINUE(int, ref_browser, &np);
@@ -767,7 +783,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.8.5 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.8.6 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

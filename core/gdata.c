@@ -274,3 +274,25 @@ void gd_subscription_entry(buf *b, const gd_channel *c) {
 	buf_puts(b, "<yt:username"); attr(b, "display", name); buf_putc(b, '>'); buf_xml(b, uid); buf_puts(b, "</yt:username>");
 	buf_puts(b, "<yt:unreadCount>0</yt:unreadCount></entry>");
 }
+
+/* an entry of a channel feed (channel search, channelstandardfeeds) */
+void gd_channel_entry(buf *b, const gd_channel *c) {
+	const char *uid = uid_of(c->channel_id);
+	const char *name = c->name && *c->name ? c->name : uid;
+	buf_puts(b, "<entry><id>tag:youtube.com,2008:channel:"); buf_xml(b, uid); buf_puts(b, "</id>");
+	buf_puts(b, "<updated>"); gd_iso(b, ytc_now()); buf_puts(b, "</updated>");
+	buf_puts(b, "<category scheme='http://schemas.google.com/g/2005#kind' term='http://gdata.youtube.com/schemas/2007#channel'/>");
+	tag(b, "title", name);
+	tag(b, "summary", c->description ? c->description : "");
+	buf_puts(b, "<link rel='alternate' type='text/html' href='http://www.youtube.com/channel/"); buf_xml(b, c->channel_id); buf_puts(b, "'/>");
+	buf_puts(b, "<link rel='self' type='application/atom+xml' href='" GDATA "/feeds/api/channels/"); buf_xml(b, uid); buf_puts(b, "?v=2'/>");
+	buf_puts(b, "<author>"); tag(b, "name", name); buf_puts(b, "<uri>" GDATA "/feeds/api/users/"); buf_xml(b, uid); buf_puts(b, "</uri>");
+	tag(b, "yt:userId", uid); buf_puts(b, "</author>");
+	tag(b, "yt:channelId", c->channel_id);
+	buf_puts(b, "<gd:feedLink rel='http://gdata.youtube.com/schemas/2007#user.uploads' href='" GDATA "/feeds/api/users/"); buf_xml(b, uid);
+	buf_puts(b, "/uploads?v=2' countHint='"); buf_putll(b, c->videos); buf_puts(b, "'/>");
+	buf_puts(b, "<yt:channelStatistics subscriberCount='"); buf_putll(b, c->subscribers); buf_puts(b, "' viewCount='0'/>");
+	buf_puts(b, "<media:thumbnail url='"); buf_xml(b, c->avatar); buf_puts(b, "'/>");
+	buf_puts(b, "<media:group><media:thumbnail url='"); buf_xml(b, c->avatar); buf_puts(b, "' height='88' width='88'/></media:group>");
+	buf_puts(b, "</entry>");
+}

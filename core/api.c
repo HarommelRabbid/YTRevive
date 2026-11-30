@@ -790,49 +790,101 @@ static void account_profile(ytc_response *resp) {
 }
 
 typedef struct { gd_channel *c; int n, cap; } chlist;
+static void chlist_free(chlist *l) { for (int i = 0; i < l->n; i++) channel_free(&l->c[i]); ytc_free(l->c); memset(l, 0, sizeof(*l)); }
+
+/* any renderer that stands for a channel: channelRenderer / gridChannelRenderer (WEB),
+ * guideEntryRenderer (WEB guide), tileRenderer of a channel (TV) */
 static void collect_channel(const cJSON *o, void *ctx) {
 	chlist *l = (chlist *)ctx;
-	const char *cid = jstr(o, "channelId");
-	if (!cid || strncmp(cid, "UC", 2) || strlen(cid) != 24) return;
+	char cid[25];
+	const char *direct = jstr(o, "channelId");
+	if (direct && strlen(direct) == 24) strcpy(cid, direct);
+	else {
+		const char *ct = jstr(o, "contentType");
+		if (ct && strcmp(ct, "TILE_CONTENT_TYPE_CHANNEL")) return; /* a video tile */
+		if (!first_channel_id(o, cid)) return;
+	}
+	if (strncmp(cid, "UC", 2)) return;
 	for (int i = 0; i < l->n; i++) if (!strcmp(l->c[i].channel_id, cid)) return;
+	char *name = jtext(J(o, "title"));
+	if (!name || !*name) { ytc_free(name); name = jtext(J(o, "formattedTitle")); }
+	if (!name || !*name) { ytc_free(name); name = jtext(J(J(J(o, "metadata"), "tileMetadataRenderer"), "title")); }
+	if (!name || !*name) { ytc_free(name); return; }
 	if (l->n == l->cap) {
 		int nc = l->cap ? l->cap * 2 : 32;
 		gd_channel *nn = (gd_channel *)ytc_realloc(l->c, nc * sizeof(gd_channel));
-		if (!nn) return;
+		if (!nn) { ytc_free(name); return; }
 		l->c = nn; l->cap = nc;
 	}
 	gd_channel *c = &l->c[l->n++];
 	memset(c, 0, sizeof(*c));
 	strcpy(c->channel_id, cid);
-	c->name = jtext(J(o, "title"));
-	const cJSON *th = J(J(o, "thumbnail"), "thumbnails");
+	c->name = name;
+	c->description = jtext(J(o, "descriptionSnippet"));
+	/* "1.2M subscribers" is in subscriberCountText or (newer layout) videoCountText */
+	const char *keys[2] = {"subscriberCountText", "videoCountText"};
+	for (int k = 0; k < 2 && !c->subscribers; k++) {
+		char *t = jtext(J(o, keys[k]));
+		if (t && strstr(t, "subscriber")) c->subscribers = parse_count(t);
+		ytc_free(t);
+	}
+	const cJSON *th = jfind(o, "thumbnails");
 	buf a; buf_init(&a);
 	avatar_url(jstr(cJSON_GetArrayItem(th, cJSON_GetArraySize(th) - 1), "url"), &a);
 	c->avatar = buf_take(&a);
-	if (c->name && *c->name) remember_name(c->name, cid);
+	remember_name(name, cid);
+}
+static void collect_channels(const cJSON *r, chlist *l) {
+	static const char *const kinds[] = {"channelRenderer", "gridChannelRenderer", "guideEntryRenderer", "tileRenderer"};
+	for (int i = 0; i < 4; i++) jfind_all(r, kinds[i], collect_channel, l);
+}
+
+static void channel_feed(ytc_response *resp, const req_url *u, chlist *l, const char *title, const char *feed_id) {
+	int start, per;
+	paging(u->query, &start, &per);
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	gd_feed_begin(&b, title, feed_id, "channel", u->path, q.p, start, per, l->n, l->n > start - 1 + per);
+	for (int i = start - 1; i < l->n && i < start - 1 + per; i++) gd_channel_entry(&b, &l->c[i]);
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	buf_free(&q);
 }
 
 static void subscriptions_list(ytc_response *resp, const req_url *u) {
 	if (!g_tok) { need_auth(resp); return; }
+	/* the bridge server's order: each works for some accounts only */
+	static const struct { int client; const char *ep, *body; } T[] = {
+		{CLIENT_TV, "browse", "\"browseId\":\"FEchannels\""}, {CLIENT_TV, "browse", "\"browseId\":\"FEsubscriptions\""},
+		{CLIENT_WEB, "guide", ""}, {CLIENT_WEB, "browse", "\"browseId\":\"FEchannels\""},
+	};
 	chlist l = {0, 0, 0};
-	int st = 0;
-	cJSON *r = it_call(CLIENT_WEB, "browse", "\"browseId\":\"FEchannels\"", g_tok, &st);
-	for (int guard = 0; r && guard < 10; guard++) {
-		int before = l.n;
-		jfind_all(r, "channelRenderer", collect_channel, &l);
-		jfind_all(r, "gridChannelRenderer", collect_channel, &l);
-		char *t = continuation_token(r);
+	int unauthorized = 0;
+	for (int t = 0; t < 4 && !l.n; t++) {
+		int st = 0;
+		cJSON *r = it_call(T[t].client, T[t].ep, T[t].body, g_tok, &st);
+		if (st == 401) unauthorized = 1;
+		for (int guard = 0; r && guard < 10; guard++) {
+			int before = l.n;
+			collect_channels(r, &l);
+			char *tk = strcmp(T[t].ep, "browse") ? 0 : continuation_token(r);
+			cJSON_Delete(r);
+			r = 0;
+			if (!tk || l.n == before) { ytc_free(tk); break; }
+			buf b; buf_init(&b);
+			buf_puts(&b, "\"continuation\":\""); buf_puts(&b, tk); buf_putc(&b, '"');
+			ytc_free(tk);
+			r = it_call(T[t].client, "browse", b.p, g_tok, 0);
+			buf_free(&b);
+		}
 		cJSON_Delete(r);
-		r = 0;
-		if (!t || l.n == before) { ytc_free(t); break; }
-		buf b; buf_init(&b);
-		buf_puts(&b, "\"continuation\":\""); buf_puts(&b, t); buf_putc(&b, '"');
-		ytc_free(t);
-		r = it_call(CLIENT_WEB, "browse", b.p, g_tok, 0);
-		buf_free(&b);
+		buf m; buf_init(&m);
+		buf_puts(&m, "[core] subscriptions via "); buf_puts(&m, T[t].ep); buf_putc(&m, '/'); buf_puts(&m, T[t].client == CLIENT_TV ? "TV" : "WEB");
+		buf_puts(&m, ": "); buf_putll(&m, l.n); buf_puts(&m, " channels, HTTP "); buf_putll(&m, st);
+		ytc_log(m.p); buf_free(&m);
 	}
-	cJSON_Delete(r);
-	if (st == 401) { need_auth(resp); for (int i = 0; i < l.n; i++) channel_free(&l.c[i]); ytc_free(l.c); return; }
+	if (!l.n && unauthorized) { need_auth(resp); return; }
 	int start, per;
 	paging(u->query, &start, &per);
 	buf q; buf_init(&q);
@@ -844,8 +896,41 @@ static void subscriptions_list(ytc_response *resp, const req_url *u) {
 	gd_feed_end(&b);
 	resp_xml(resp, 200, &b);
 	buf_free(&q);
-	for (int i = 0; i < l.n; i++) channel_free(&l.c[i]);
-	ytc_free(l.c);
+	chlist_free(&l);
+}
+
+/* channel search (/feeds/api/channels?q=) and the channel lists
+ * (/feeds/api/channelstandardfeeds/...: channels for the home-feed topics) */
+static void channel_search_into(const char *q, chlist *l) {
+	cJSON *r = it_search(q, "EgIQAg%3D%3D" /* type: channel */, 0);
+	collect_channels(r, l);
+	cJSON_Delete(r);
+}
+static void channels_search(ytc_response *resp, const req_url *u) {
+	char q[200];
+	qget(u->query, "q", q, sizeof(q));
+	chlist l = {0, 0, 0};
+	if (q[0]) channel_search_into(q, &l);
+	buf t; buf_init(&t); buf_puts(&t, "Channels matching: "); buf_puts(&t, q);
+	channel_feed(resp, u, &l, t.p, "tag:youtube.com,2008:channels");
+	buf_free(&t);
+	chlist_free(&l);
+}
+static void channel_standard_feed(ytc_response *resp, const req_url *u, const char *feed) {
+	chlist l = {0, 0, 0};
+	const char *t = ytc_cfg.topics;
+	for (int n = 0; *t && n < 4; n++) {
+		while (*t == ',' || *t == ' ') t++;
+		int k = 0;
+		while (t[k] && t[k] != ',') k++;
+		if (k > 0 && k < 60) { char one[64]; memcpy(one, t, k); one[k] = 0; channel_search_into(one, &l); }
+		t += k;
+	}
+	if (!l.n) channel_search_into("popular", &l);
+	buf fid; buf_init(&fid); buf_puts(&fid, "tag:youtube.com,2008:channelstandardfeed:"); buf_puts(&fid, feed);
+	channel_feed(resp, u, &l, "Channels", fid.p);
+	buf_free(&fid);
+	chlist_free(&l);
 }
 
 /* tiny helpers for the app's Atom POST bodies */
@@ -1027,6 +1112,8 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 	}
 	if (strcmp(s[0], "feeds") || strcmp(s[1], "api")) return 0;
 
+	if (get && !strcmp(s[2], "channelstandardfeeds")) { if (!dry) channel_standard_feed(resp, &u, s[4][0] ? s[4] : s[3]); return 1; }
+	if (get && !strcmp(s[2], "channels") && !s[3][0]) { if (!dry) channels_search(resp, &u); return 1; }
 	if (get && !strcmp(s[2], "standardfeeds")) { if (!dry) standard_feed(resp, &u, s[4][0] ? s[4] : s[3]); return 1; }
 	if (!strcmp(s[2], "videos")) {
 		if (!s[3][0] && get) {

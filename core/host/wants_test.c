@@ -24,6 +24,8 @@ int main(void) {
 		{"GET", "http://gdata.youtube.com/vp/WbcJkNL7GyU/22", 1}, /* old video URLs still answered */
 		{"GET", "http://192.168.1.2:8787/o/oauth2/auth", 0},
 		{"POST", "https://accounts.google.com/o/oauth2/token", 1},
+		{"GET", "http://gdata.youtube.com/feeds/api/channels?q=cars&start-index=1&max-results=50&v=2.1", 1},
+		{"GET", "http://gdata.youtube.com/feeds/api/channelstandardfeeds/most_viewed?start-index=1&max-results=20&time=all_time&v=2.1", 1},
 		{"GET", "http://ytrevive.local/signin/start", 1},
 	};
 	int bad = 0;

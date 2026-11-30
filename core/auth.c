@@ -14,6 +14,9 @@
 #define TV_CLIENT_ID "861556708454-d6dlm3lh05idd8npek18k6be8ba3oc68.apps.googleusercontent.com"
 #define TV_CLIENT_SECRET "SboVhoG9s0rNafixCSGGKXAT"
 #define SCOPE "http://gdata.youtube.com https://www.googleapis.com/auth/youtube"
+/* for the sign-in page (main.c) */
+const char *auth_client_id(void);
+const char *auth_client_id(void) { return "client_id=" TV_CLIENT_ID "&client_secret=" TV_CLIENT_SECRET; }
 #define DEVICE_URL "https://oauth2.googleapis.com/device/code"
 #define TOKEN_URL "https://oauth2.googleapis.com/token"
 
@@ -126,6 +129,7 @@ void auth_start(ytc_response *resp) {
 	buf_puts(&b, uc); buf_putc(&b, '\n');
 	const char *vu = jstr(r, "verification_url");
 	buf_puts(&b, vu ? vu : "https://www.google.com/device"); buf_putc(&b, '\n');
+	buf_puts(&b, dc); buf_putc(&b, '\n'); /* for the page's own polling */
 	text_resp(resp, 200, "text/plain", &b);
 	cJSON_Delete(r);
 	ytc_log("[auth] device code issued");
@@ -193,6 +197,21 @@ void auth_token(ytc_response *resp, const char *body) {
 	form_get(body, "grant_type", grant, sizeof(grant));
 	if (!strcmp(grant, "authorization_code")) {
 		form_get(body, "code", val, sizeof(val));
+		if (!strncmp(val, "RT.", 3)) { /* the sign-in page got the tokens itself and passed the refresh token */
+			ytc_file_write("signin.dat", "", 0);
+			buf f; buf_init(&f);
+			form_put(&f, "client_id", TV_CLIENT_ID);
+			form_put(&f, "client_secret", TV_CLIENT_SECRET);
+			form_put(&f, "refresh_token", val + 3);
+			form_put(&f, "grant_type", "refresh_token");
+			int st = 0;
+			cJSON *r = post_form(TOKEN_URL, f.p, &st);
+			buf_free(&f);
+			if (r && jstr(r, "access_token")) { ytc_log("[auth] signed in (from the page)"); token_json(resp, r, val + 3); }
+			else json_error(resp, 400, "invalid_grant");
+			cJSON_Delete(r);
+			return;
+		}
 		pending_t p;
 		int found = 0;
 		ytc_lock();
