@@ -125,6 +125,50 @@ static int vreq_create(int method, const char *url) {
 }
 
 /* ------------------------------------------------------------------ hooks on id-based calls */
+/* every call the app makes on a virtual id is logged (log=1), to spot unsupported ones */
+#define VLOG(v, what) do { if (g_log) log_printf("[vreq] %08x %s", (int)(VREQ_BASE + ((v) - g_vreq)), what); } while (0)
+
+static tai_hook_ref_t ref_v_autoredir, ref_v_getautoredir, ref_v_authen, ref_v_authcb, ref_v_retry, ref_v_sslcb;
+static SceUID hk_v_autoredir = -1, hk_v_getautoredir = -1, hk_v_authen = -1, hk_v_authcb = -1, hk_v_retry = -1, hk_v_sslcb = -1;
+/* per-request settings PAF's file downloader makes; accepted and ignored on virtual requests */
+static int hook_v_SetAutoRedirect(int id, int en) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_autoredir, id, en);
+	VLOG(v, "SetAutoRedirect");
+	return 0;
+}
+static int hook_v_GetAutoRedirect(int id, int *en) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_getautoredir, id, en);
+	VLOG(v, "GetAutoRedirect");
+	if (en) *en = 1;
+	return 0;
+}
+static int hook_v_SetAuthEnabled(int id, int en) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_authen, id, en);
+	VLOG(v, "SetAuthEnabled");
+	return 0;
+}
+static int hook_v_SetAuthInfoCallback(int id, void *cb, void *arg) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_authcb, id, cb, arg);
+	VLOG(v, "SetAuthInfoCallback");
+	return 0;
+}
+static int hook_v_SetResolveRetry(int id, int retry) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_retry, id, retry);
+	VLOG(v, "SetResolveRetry");
+	return 0;
+}
+static int hook_v_SetSslCallback(int id, void *cb, void *arg) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_sslcb, id, cb, arg);
+	VLOG(v, "SetSslCallback");
+	return 0;
+}
+
 static tai_hook_ref_t ref_v_hdr, ref_v_gzip, ref_v_tconn, ref_v_trecv, ref_v_tsend, ref_v_tres,
 	ref_v_len, ref_v_read, ref_v_allhdr, ref_v_abort, ref_v_delreq;
 static SceUID hk_v_hdr = -1, hk_v_gzip = -1, hk_v_tconn = -1, hk_v_trecv = -1, hk_v_tsend = -1, hk_v_tres = -1,
@@ -133,6 +177,7 @@ static SceUID hk_v_hdr = -1, hk_v_gzip = -1, hk_v_tconn = -1, hk_v_trecv = -1, h
 static int hook_v_AddRequestHeader(int id, const char *name, const char *value, unsigned int mode) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_hdr, id, name, value, mode);
+	if (g_log) log_printf("[vreq] %08x AddRequestHeader %s: %s", id, name ? name : "?", value ? value : "?");
 	if (name && value && s_ieq_n(name, "Authorization", 14)) { ytc_free(v->auth); v->auth = ytc_strdup(value); }
 	if (name && value && s_ieq_n(name, "Range", 6)) s_copy(v->range, value, sizeof(v->range));
 	return 0;
@@ -172,6 +217,7 @@ static int vreq_send(vreq *v, const void *data, unsigned int size) {
 static int hook_v_GetResponseContentLength(int id, unsigned long long *len) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_len, id, len);
+	VLOG(v, "GetResponseContentLength");
 	if (len) *len = (unsigned long long)(v->resp.media_len ? v->resp.media_len : v->resp.body_len);
 	return 0;
 }
@@ -201,11 +247,17 @@ static int hook_v_ReadData(int id, void *data, unsigned int size) {
 static int hook_v_GetAllResponseHeaders(int id, char **header, unsigned int *size) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_allhdr, id, header, size);
+	VLOG(v, "GetAllResponseHeaders");
 	if (header) *header = v->headers;
 	if (size) *size = s_len(v->headers);
 	return 0;
 }
-static int hook_v_AbortRequest(int id) { return vreq_get(id) ? 0 : TAI_CONTINUE(int, ref_v_abort, id); }
+static int hook_v_AbortRequest(int id) {
+	vreq *v = vreq_get(id);
+	if (!v) return TAI_CONTINUE(int, ref_v_abort, id);
+	VLOG(v, "AbortRequest");
+	return 0;
+}
 static int hook_v_DeleteRequest(int id) {
 	vreq *v = vreq_get(id);
 	if (!v) return TAI_CONTINUE(int, ref_v_delreq, id);
@@ -231,6 +283,12 @@ static void install_vhttp_hooks(void) {
 	try_hook(&hk_v_allhdr, &ref_v_allhdr, 0x11F6C27F, hook_v_GetAllResponseHeaders, "sceHttpGetAllResponseHeaders");
 	try_hook(&hk_v_abort, &ref_v_abort, 0xEA61662F, hook_v_AbortRequest, "sceHttpAbortRequest");
 	try_hook(&hk_v_delreq, &ref_v_delreq, 0x3D3D29AD, hook_v_DeleteRequest, "sceHttpDeleteRequest");
+	try_hook(&hk_v_autoredir, &ref_v_autoredir, 0x34891C3F, hook_v_SetAutoRedirect, "sceHttpSetAutoRedirect");
+	try_hook(&hk_v_getautoredir, &ref_v_getautoredir, 0x6EAD73EB, hook_v_GetAutoRedirect, "sceHttpGetAutoRedirect");
+	try_hook(&hk_v_authen, &ref_v_authen, 0x11EC42D0, hook_v_SetAuthEnabled, "sceHttpSetAuthEnabled");
+	try_hook(&hk_v_authcb, &ref_v_authcb, 0xE0A3A88D, hook_v_SetAuthInfoCallback, "sceHttpSetAuthInfoCallback");
+	try_hook(&hk_v_retry, &ref_v_retry, 0x9AB56EA7, hook_v_SetResolveRetry, "sceHttpSetResolveRetry");
+	try_hook(&hk_v_sslcb, &ref_v_sslcb, 0xA0926037, hook_v_SetSslCallback, "sceHttpsSetSslCallback");
 }
 
 #define RELEASE(h, r) if (h >= 0) { taiHookRelease(h, r); h = -1; }
@@ -239,5 +297,7 @@ static void release_vhttp_hooks(void) {
 	RELEASE(hk_v_trecv, ref_v_trecv) RELEASE(hk_v_tsend, ref_v_tsend) RELEASE(hk_v_tres, ref_v_tres)
 	RELEASE(hk_v_len, ref_v_len) RELEASE(hk_v_read, ref_v_read) RELEASE(hk_v_allhdr, ref_v_allhdr)
 	RELEASE(hk_v_abort, ref_v_abort) RELEASE(hk_v_delreq, ref_v_delreq)
+	RELEASE(hk_v_autoredir, ref_v_autoredir) RELEASE(hk_v_getautoredir, ref_v_getautoredir) RELEASE(hk_v_authen, ref_v_authen)
+	RELEASE(hk_v_authcb, ref_v_authcb) RELEASE(hk_v_retry, ref_v_retry) RELEASE(hk_v_sslcb, ref_v_sslcb)
 }
 #endif

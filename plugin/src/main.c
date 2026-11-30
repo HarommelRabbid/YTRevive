@@ -227,7 +227,11 @@ static SceUID hk_status = -1, hk_send = -1;
 
 static int hook_sceHttpGetStatusCode(int reqId, int *statusCode) {
 	vreq *v = vreq_get(reqId);
-	if (v) { if (statusCode) *statusCode = v->sent ? v->resp.status : 0; return v->sent ? 0 : (int)0x80431082; }
+	if (v) {
+		VLOG(v, "GetStatusCode");
+		if (statusCode) *statusCode = v->sent ? v->resp.status : 0;
+		return v->sent ? 0 : (int)0x80431082;
+	}
 	int r = TAI_CONTINUE(int, ref_status, reqId, statusCode);
 	log_printf("[http] status %d (ret %08x) for %s", statusCode ? *statusCode : -1, r, req_url(reqId));
 	return r;
@@ -235,7 +239,7 @@ static int hook_sceHttpGetStatusCode(int reqId, int *statusCode) {
 
 static int hook_sceHttpSendRequest(int reqId, const void *data, unsigned int size) {
 	vreq *v = vreq_get(reqId);
-	if (v) return vreq_send(v, data, size);
+	if (v) { VLOG(v, "SendRequest"); return vreq_send(v, data, size); }
 	int r = TAI_CONTINUE(int, ref_send, reqId, data, size);
 	if (r < 0) log_printf("[http] send FAILED %08x for %s", r, req_url(reqId));
 	return r;
@@ -511,7 +515,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.0 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.1 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
