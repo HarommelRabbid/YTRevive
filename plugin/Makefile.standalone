@@ -2,7 +2,7 @@
 # make -f Makefile.standalone VITAHEADERS=/path/to/vita-headers TAIHEN=/path/to/taiHEN STUBS=/path/to/stubs VITATOOLS=/opt/vitasdk/bin
 CC = arm-none-eabi-gcc
 VITATOOLS ?= /opt/vitasdk/bin
-CFLAGS = -mcpu=cortex-a9 -mthumb -mfloat-abi=softfp -O2 -Wall -Wextra -Wno-unused-parameter \
+CFLAGS = -mcpu=cortex-a9 -mthumb -mfloat-abi=softfp -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter \
          -ffreestanding -fno-builtin -fno-stack-protector -fno-common \
          -I$(VITAHEADERS)/include -I$(TAIHEN)
 CORE = ../core/auth.c ../core/buf.c ../core/yt.c ../core/gdata.c ../core/api.c ../core/media.c ../core/cJSON.c

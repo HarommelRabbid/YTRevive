@@ -11,7 +11,9 @@ endif()
 project(ytrevive C)
 include("${VITASDK}/share/vita.cmake" REQUIRED)
 
-set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wl,-q -Wall -O2 -nostdlib -fno-builtin")
+# gnu11: GCC 15 defaults to C23, where taiHEN's TAI_CONTINUE (a call through "int (*)()")
+# no longer accepts arguments
+set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu11 -Wl,-q -Wall -O2 -nostdlib -fno-builtin")
 
 add_executable(ytrevive
   src/main.c src/vita_platform.c src/minilibc.c
