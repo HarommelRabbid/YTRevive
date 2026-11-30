@@ -1427,19 +1427,21 @@ void ytc_init(void) {
 }
 
 /* dry = 1: only report whether the request would be handled (no network, no side effects) */
-static int dispatch(const char *method, const char *url, const char *range, const char *body, ytc_response *resp, int dry) {
-	req_url u;
-	parse_url(url, &u);
+/* The URL and its path segments live on the heap: ytc_wants() runs on the app's own
+ * threads (e.g. the player's SceVideoCoreNetFileSource), whose stacks are small, and
+ * a ~4 KB frame overflowed one (data abort when a video started, 1.9.2). */
+static int dispatch_impl(const char *method, const char *url, const char *range, const char *body, ytc_response *resp, int dry,
+                         req_url *up, char (*s)[128]) {
+	(void)url;
 	int get = !strcmp(method, "GET");
-	char s[8][128]; /* path segments (runs on the app's threads too: keep the stack small) */
 	if (!dry) { /* region=auto: follow the country the app asks for (its restriction= parameter) */
 		char r[8];
-		qget(u.query, "restriction", r, sizeof(r));
+		qget(up->query, "restriction", r, sizeof(r));
 		if (strlen(r) == 2) { ytc_lock(); g_app_region[0] = r[0] & ~0x20; g_app_region[1] = r[1] & ~0x20; g_app_region[2] = 0; ytc_unlock(); }
 	}
-	for (int i = 0; i < 8; i++) seg(u.path, i, s[i], sizeof(s[i]));
+	for (int i = 0; i < 8; i++) seg(up->path, i, s[i], sizeof(s[i]));
 
-	if (!strcmp(u.path, "/youtube/accounts/registerDevice")) {
+	if (!strcmp(up->path, "/youtube/accounts/registerDevice")) {
 		if (dry) return 1;
 		buf b; buf_init(&b);
 		buf_puts(&b, "DeviceId=59747265766976650\nDeviceKey=WVRSZXZpdmVEZXZpY2VLZXk=\n");
@@ -1447,7 +1449,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		resp->body_len = b.len; resp->body = buf_take(&b);
 		return 1;
 	}
-	if (!strcmp(u.path, "/accounts/ClientLogin")) {
+	if (!strcmp(up->path, "/accounts/ClientLogin")) {
 		if (dry) return 1;
 		buf b; buf_init(&b);
 		buf_puts(&b, "Error=BadAuthentication\nInfo=WebLoginRequired\n");
@@ -1455,36 +1457,36 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		resp->body_len = b.len; resp->body = buf_take(&b);
 		return 1;
 	}
-	if (get && !strcmp(u.path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
-	if ((get || !strcmp(method, "HEAD")) && !strcmp(s[0], "yt3") && s[1][0]) { if (!dry) avatar_proxy(resp, u.path); return 1; }
+	if (get && !strcmp(up->path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
+	if ((get || !strcmp(method, "HEAD")) && !strcmp(s[0], "yt3") && s[1][0]) { if (!dry) avatar_proxy(resp, up->path); return 1; }
 	/* sign-in (auth.c) */
-	if (get && !strcmp(u.path, "/signin/start")) { if (!dry) auth_start(resp); return 1; }
-	if (get && !strcmp(u.path, "/signin/poll")) {
-		if (!dry) { char sid[24]; qget(u.query, "sid", sid, sizeof(sid)); auth_poll(resp, sid); }
+	if (get && !strcmp(up->path, "/signin/start")) { if (!dry) auth_start(resp); return 1; }
+	if (get && !strcmp(up->path, "/signin/poll")) {
+		if (!dry) { char sid[24]; qget(up->query, "sid", sid, sizeof(sid)); auth_poll(resp, sid); }
 		return 1;
 	}
-	if (!get && !strcmp(u.path, "/o/oauth2/token")) { if (!dry) auth_token(resp, body); return 1; }
+	if (!get && !strcmp(up->path, "/o/oauth2/token")) { if (!dry) auth_token(resp, body); return 1; }
 	if (ytc_cfg.play && (get || !strcmp(method, "HEAD")) && !strcmp(s[0], "vp") && strlen(s[1]) == 11 && s[2][0]) {
 		if (!dry) video(resp, s[1], (int)ytc_atoll(s[2]), !get, range);
 		return 1;
 	}
 	if (strcmp(s[0], "feeds") || strcmp(s[1], "api")) return 0;
 
-	if (get && !strcmp(s[2], "channelstandardfeeds")) { if (!dry) channel_standard_feed(resp, &u, s[4][0] ? s[4] : s[3]); return 1; }
-	if (get && !strcmp(s[2], "channels") && !s[3][0]) { if (!dry) channels_search(resp, &u); return 1; }
-	if (get && !strcmp(s[2], "standardfeeds")) { if (!dry) standard_feed(resp, &u, s[4][0] ? s[4] : s[3]); return 1; }
+	if (get && !strcmp(s[2], "channelstandardfeeds")) { if (!dry) channel_standard_feed(resp, up, s[4][0] ? s[4] : s[3]); return 1; }
+	if (get && !strcmp(s[2], "channels") && !s[3][0]) { if (!dry) channels_search(resp, up); return 1; }
+	if (get && !strcmp(s[2], "standardfeeds")) { if (!dry) standard_feed(resp, up, s[4][0] ? s[4] : s[3]); return 1; }
 	if (!strcmp(s[2], "videos")) {
 		if (!s[3][0] && get) {
 			if (dry) return 1;
 			char q[256], v[32];
-			qget(u.query, "q", q, sizeof(q));
-			if (!q[0]) { standard_feed(resp, &u, "most_popular"); return 1; }
-			qget(u.query, "orderby", v, sizeof(v));
+			qget(up->query, "q", q, sizeof(q));
+			if (!q[0]) { standard_feed(resp, up, "most_popular"); return 1; }
+			qget(up->query, "orderby", v, sizeof(v));
 			int sort = !strcmp(v, "published") ? 2 : !strcmp(v, "viewCount") ? 3 : !strcmp(v, "rating") ? 1 : 0;
-			qget(u.query, "time", v, sizeof(v));
-			int up = !strcmp(v, "today") ? 2 : !strcmp(v, "this_week") ? 3 : !strcmp(v, "this_month") ? 4 : 0;
+			qget(up->query, "time", v, sizeof(v));
+			int upl = !strcmp(v, "today") ? 2 : !strcmp(v, "this_week") ? 3 : !strcmp(v, "this_month") ? 4 : 0;
 			buf t; buf_init(&t); buf_puts(&t, "Videos matching: "); buf_puts(&t, q);
-			search_feed(resp, &u, q, sort, up, t.p);
+			search_feed(resp, up, q, sort, upl, t.p);
 			buf_free(&t);
 			return 1;
 		}
@@ -1505,10 +1507,10 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			if (!strcmp(s[4], "related")) {
 				if (dry) return 1;
 				char key[64] = "related:"; strcat(key, s[3]);
-				render_page(resp, &u, pager_get(key, PG_RELATED, s[3], 0), "Related videos", "tag:youtube.com,2008:related", 0);
+				render_page(resp, up, pager_get(key, PG_RELATED, s[3], 0), "Related videos", "tag:youtube.com,2008:related", 0);
 				return 1;
 			}
-			if (!strcmp(s[4], "comments")) { if (!dry) comments_feed(resp, &u, s[3]); return 1; }
+			if (!strcmp(s[4], "comments")) { if (!dry) comments_feed(resp, up, s[3]); return 1; }
 		}
 		if (strlen(s[3]) == 11 && !strcmp(s[4], "ratings") && !strcmp(method, "POST")) { if (!dry) rate_video(resp, s[3], body); return 1; }
 		if (strlen(s[3]) == 11 && !strcmp(s[4], "comments") && !s[5][0] && !strcmp(method, "POST")) { if (!dry) post_comment(resp, s[3], body); return 1; }
@@ -1520,22 +1522,22 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && get) {
 		if (dry) return 1;
 		char key[256] = "playlist:"; strncat(key, s[3], 200);
-		render_page(resp, &u, pager_get(key, PG_PLAYLIST, s[3], 0), "Playlist", "tag:youtube.com,2008:playlist", 0);
+		render_page(resp, up, pager_get(key, PG_PLAYLIST, s[3], 0), "Playlist", "tag:youtube.com,2008:playlist", 0);
 		return 1;
 	}
 	if (!strcmp(s[2], "users") && !strcmp(s[3], "default")) {
 		const char *f = s[4];
 		if (get && !f[0]) { if (!dry) account_profile(resp); return 1; }
 		if (get && !strcmp(f, "recommendations") && !s[5][0]) {
-			if (!dry) auth_feed(resp, &u, "FEwhat_to_watch", "Recommended for you", "tag:youtube.com,2008:user:default:recommendations");
+			if (!dry) auth_feed(resp, up, "FEwhat_to_watch", "Recommended for you", "tag:youtube.com,2008:user:default:recommendations");
 			return 1;
 		}
 		if (get && !strcmp(f, "newsubscriptionvideos") && !s[5][0]) {
-			if (!dry) auth_feed(resp, &u, "FEsubscriptions", "New subscription videos", "tag:youtube.com,2008:user:default:newsubscriptionvideos");
+			if (!dry) auth_feed(resp, up, "FEsubscriptions", "New subscription videos", "tag:youtube.com,2008:user:default:newsubscriptionvideos");
 			return 1;
 		}
 		if (get && (!strcmp(f, "favorites") || !strcmp(f, "watch_later")) && !s[5][0]) {
-			if (!dry) auth_feed(resp, &u, f[0] == 'f' ? "VLLL" : "VLWL", f[0] == 'f' ? "Favorites" : "Watch Later",
+			if (!dry) auth_feed(resp, up, f[0] == 'f' ? "VLLL" : "VLWL", f[0] == 'f' ? "Favorites" : "Watch Later",
 			                   f[0] == 'f' ? "tag:youtube.com,2008:user:default:favorites" : "tag:youtube.com,2008:user:default:watch_later");
 			return 1;
 		}
@@ -1546,7 +1548,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) edit_list(resp, list, body, s[5]); return 1; }
 		}
 		if (!strcmp(f, "subscriptions")) {
-			if (get && !s[5][0]) { if (!dry) subscriptions_list(resp, &u); return 1; }
+			if (get && !s[5][0]) { if (!dry) subscriptions_list(resp, up); return 1; }
 			if (!strcmp(method, "POST") && !s[5][0]) { if (!dry) subscribe(resp, body, 0); return 1; }
 			if (!strcmp(method, "POST") && !strcmp(s[5], "batch")) { if (!dry) subscriptions_batch(resp, body); return 1; }
 			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) subscribe(resp, body, s[5]); return 1; }
@@ -1555,15 +1557,15 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			if (dry) return 1;
 			char cid[25];
 			if (!g_tok) { need_auth(resp); return 1; }
-			if (!account_cid(cid)) { empty_feed(resp, &u, f[0] == 'p' ? "playlistLink" : "video"); return 1; }
-			if (f[0] == 'p') my_playlists(resp, &u);
+			if (!account_cid(cid)) { empty_feed(resp, up, f[0] == 'p' ? "playlistLink" : "video"); return 1; }
+			if (f[0] == 'p') my_playlists(resp, up);
 			else {
 				char key[64] = "uploads:"; strcat(key, cid);
-				render_page(resp, &u, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
+				render_page(resp, up, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
 			}
 			return 1;
 		}
-		if (get && !strcmp(f, "events") && !s[5][0]) { if (!dry) empty_feed(resp, &u, "video"); return 1; }
+		if (get && !strcmp(f, "events") && !s[5][0]) { if (!dry) empty_feed(resp, up, "video"); return 1; }
 		if (!strcmp(f, "playlists") && !strcmp(method, "POST") && !s[5][0]) { if (!dry) create_playlist(resp, body); return 1; }
 		if (!strcmp(f, "playlists") && !strcmp(method, "DELETE") && s[5][0]) { if (!dry) delete_playlist(resp, s[5]); return 1; }
 		return 0;
@@ -1573,7 +1575,7 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 	    !s[5][0]) {
 		if (dry) return 1;
 		char cid[25];
-		if (!strcmp(s[4], "events") || !strcmp(s[4], "subscriptions")) { empty_feed(resp, &u, "video"); return 1; }
+		if (!strcmp(s[4], "events") || !strcmp(s[4], "subscriptions")) { empty_feed(resp, up, "video"); return 1; }
 		if (!resolve_channel(s[3], cid)) { resp_error(resp, 404, "ResourceNotFoundException", "unknown user"); return 1; }
 		if (!s[4][0]) {
 			gd_channel c;
@@ -1586,14 +1588,24 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		}
 		if (!strcmp(s[4], "uploads")) {
 			char key[64] = "uploads:"; strcat(key, cid);
-			render_page(resp, &u, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
+			render_page(resp, up, pager_get(key, PG_UPLOADS, cid, 0), "Uploads", "tag:youtube.com,2008:uploads", 0);
 			return 1;
 		}
-		playlists_feed(resp, &u, cid);
+		playlists_feed(resp, up, cid);
 		return 1;
 	}
 	/* everything else (signed-in feeds, POSTs) is not handled yet */
 	return 0;
+}
+
+
+static int dispatch(const char *method, const char *url, const char *range, const char *body, ytc_response *resp, int dry) {
+	struct dframe { req_url u; char s[8][128]; } *f = (struct dframe *)ytc_malloc(sizeof(struct dframe));
+	if (!f) return 0;
+	parse_url(url, &f->u);
+	int r = dispatch_impl(method, url, range, body, resp, dry, &f->u, f->s);
+	ytc_free(f);
+	return r;
 }
 
 int ytc_wants(const char *method, const char *url) { return dispatch(method, url, 0, 0, 0, 1); }
