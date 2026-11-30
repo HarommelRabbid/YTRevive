@@ -48,6 +48,15 @@ int ytc_file_write(const char *name, const void *data, int n) {
 	fclose(f);
 	return ok ? 0 : -1;
 }
+int ytc_file_append(const char *name, const void *data, int n) {
+	char path[512];
+	scratch_path(path, sizeof(path), name);
+	FILE *f = fopen(path, "ab");
+	if (!f) return -1;
+	int ok = (int)fwrite(data, 1, n, f) == n;
+	fclose(f);
+	return ok ? 0 : -1;
+}
 int ytc_file_read(const char *name, long long off, void *dst, int n) {
 	char path[512];
 	scratch_path(path, sizeof(path), name);

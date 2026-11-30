@@ -80,6 +80,11 @@ int vp_init(int heap_mb, int kind) {
 }
 
 static void oom(size_t n) {
+	static unsigned int last_ms, quiet;
+	unsigned int now = sceKernelGetProcessTimeLow() / 1000;
+	if (now - last_ms < 2000 && last_ms) { quiet++; return; } /* at most one line per 2 s */
+	last_ms = now;
+	if (quiet) { char q[64]; sceClibSnprintf(q, sizeof(q), "[mem] (%u more allocations failed)", quiet); ytr_log(q); quiet = 0; }
 	char m[80];
 	sceClibSnprintf(m, sizeof(m), "out of memory for %u bytes", (unsigned)n);
 	vp_log_free_memory(m);
@@ -206,6 +211,15 @@ int ytc_file_write(const char *name, const void *data, int n) {
 	sceIoClose(fd);
 	return w == n ? 0 : -1;
 }
+int ytc_file_append(const char *name, const void *data, int n) {
+	char path[96];
+	scratch_path(path, sizeof(path), name);
+	SceUID fd = sceIoOpen(path, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_APPEND, 0666);
+	if (fd < 0) return fd;
+	int w = sceIoWrite(fd, data, n);
+	sceIoClose(fd);
+	return w == n ? 0 : -1;
+}
 int ytc_file_read(const char *name, long long off, void *dst, int n) {
 	char path[96];
 	scratch_path(path, sizeof(path), name);
@@ -321,9 +335,10 @@ static int http_ready(void) {
  * with SCE_SSL_ERROR_OUT_OF_MEMORY (0x80435022) / SCE_HTTP_ERROR_SSL (0x80431075).
  * So: at most CONN_SLOTS connections, idle ones included; a request waits for
  * a free slot; idle connections are closed after IDLE_MS. */
-#define CONN_SLOTS 3
+#define CONN_MAX 6
+#define CONN_SLOTS (ytc_cfg.net_conns > 0 && ytc_cfg.net_conns <= CONN_MAX ? ytc_cfg.net_conns : 3)
 #define IDLE_MS 3000
-static struct { char origin[96]; int conn; int busy; unsigned int last_ms; } g_cs[CONN_SLOTS];
+static struct { char origin[96]; int conn; int busy; unsigned int last_ms; } g_cs[CONN_MAX];
 /* While the app downloads a video, the last free connection is kept for the media
  * thread: feed requests and their metadata lookups queued in front of the video's
  * reads and the player ran dry. */

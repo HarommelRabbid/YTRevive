@@ -4,12 +4,14 @@
 void buf_init(buf *b) { b->p = 0; b->len = b->cap = 0; }
 void buf_free(buf *b) { if (b->p) ytc_free(b->p); buf_init(b); }
 
+/* After a failed allocation the buffer stays failed (p = NULL, cap = -1): later
+ * writes are ignored instead of retrying (and logging) the allocation each time. */
 static void buf_reserve(buf *b, int extra) {
-	if (b->len + extra + 1 <= b->cap) return;
+	if (b->cap < 0 || b->len + extra + 1 <= b->cap) return;
 	int nc = b->cap ? b->cap : 256;
 	while (nc < b->len + extra + 1) nc *= 2;
 	char *np = (char *)ytc_realloc(b->p, nc);
-	if (!np) return;
+	if (!np) { ytc_free(b->p); b->p = 0; b->len = 0; b->cap = -1; return; }
 	b->p = np;
 	b->cap = nc;
 }
@@ -17,7 +19,7 @@ static void buf_reserve(buf *b, int extra) {
 void buf_put(buf *b, const char *s, int n) {
 	if (n <= 0) return;
 	buf_reserve(b, n);
-	if (b->len + n + 1 > b->cap) return; /* out of memory */
+	if (b->cap < 0 || b->len + n + 1 > b->cap) return; /* out of memory */
 	memcpy(b->p + b->len, s, n);
 	b->len += n;
 	b->p[b->len] = 0;

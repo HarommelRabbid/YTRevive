@@ -29,6 +29,13 @@ hd=1
 ryd=1
 # Parallel requests while loading a page (1-8). Lower = less memory, slower pages.
 workers=4
+
+# Signed-out home feed: comma-separated searches (this week's most viewed videos for each)
+topics=cars,car review,technology,tech review
+
+# Extra SceSsl memory in KB (0 = keep the app's 320 KB). 192 lets the plugin use
+# 5 connections, which roughly halves the wait before a long video starts.
+ssl_extra_kb=192
 # Most memory the built-in bridge may use at once, in MB
 heap_mb=10
 # (1.7.1+) The plugin takes memory as it needs it and gives it back right away, because the

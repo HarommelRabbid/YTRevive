@@ -2,7 +2,7 @@
 #include <string.h>
 #include "gdata.h"
 
-ytc_config ytc_cfg = {"", "US", 1, 1, 1, 4, 1};
+ytc_config ytc_cfg = {"", "US", 1, 1, 1, 4, 1, "cars,car review,technology,tech review", 3};
 
 /* ------------------------------------------------------------------ url helpers */
 typedef struct { char path[512]; char query[1024]; } req_url;
@@ -354,9 +354,9 @@ static pager *destination(const char *name, const char *cid) {
 	if (!p->started) {
 		p->started = p->done = 1;
 		cJSON *r;
-		if (!strncmp(cid, "q:", 2)) { /* a search: today's uploads by views */
+		if (!strncmp(cid, "q:", 2) || !strncmp(cid, "w:", 2)) { /* a search: today's (q:) or this week's (w:) uploads by views */
 			char sp[32];
-			sp_param(3, 2, sp);
+			sp_param(3, cid[0] == 'w' ? 3 : 2, sp);
 			r = it_search(cid + 2, sp, 0);
 		} else r = it_browse(cid, 0, 0);
 		if (r) { vlist tmp; vlist_init(&tmp); extract_videos(r, &tmp); for (int i = 0; i < tmp.n; i++) vlist_push(&p->items, &tmp.v[i]); vlist_free(&tmp); }
@@ -395,23 +395,37 @@ static void standard_feed(ytc_response *resp, const req_url *u, const char *feed
 	pager *p = pager_get(key, PG_STATIC, 0, 0);
 	if (!p->started) {
 		p->started = p->done = 1;
-		static const char *const DEST[3][2] = {{"music", "UC-9-kyTW8ZkZNDHQJ6FgpwQ"}, {"news", "q:news"} /* the News page is 2.2 MB of JSON, too big for the Vita */, {"sports", "UCEgdi0XIXXZ-qJOFPf4JSKw"}};
-		vlist src[3];
-		for (int s = 0; s < 3; s++) { /* copy right away: a later pager_get may evict this pager */
-			vlist_init(&src[s]);
-			pager *d = destination(DEST[s][0], DEST[s][1]);
-			for (int i = 0; i < d->items.n; i++) vlist_push(&src[s], &d->items.v[i]);
+		/* sources: the configured topics (default: cars and technology) */
+		enum { MAXT = 4 };
+		vlist src[MAXT];
+		int nsrc = 0;
+		const char *t = ytc_cfg.topics;
+		while (*t && nsrc < MAXT) {
+			while (*t == ',' || *t == ' ') t++;
+			int n = 0;
+			while (t[n] && t[n] != ',') n++;
+			while (n && t[n - 1] == ' ') n--;
+			if (n > 0 && n < 50) {
+				char name[56] = "t:", cid[56] = "w:";
+				strncat(name, t, n); strncat(cid, t, n);
+				vlist_init(&src[nsrc]);
+				pager *d = destination(name, cid); /* copy right away: a later pager_get may evict this pager */
+				for (int i = 0; i < d->items.n; i++) vlist_push(&src[nsrc], &d->items.v[i]);
+				nsrc++;
+			}
+			t += n;
+			while (*t && *t != ',') t++;
 		}
 		p = pager_get(key, PG_STATIC, 0, 0); /* re-fetch: may have been evicted meanwhile */
 		p->started = p->done = 1;
 		vlist all;
 		vlist_init(&all);
 		int maxn = 0;
-		for (int s = 0; s < 3; s++) if (src[s].n > maxn) maxn = src[s].n;
+		for (int s = 0; s < nsrc; s++) if (src[s].n > maxn) maxn = src[s].n;
 		for (int i = 0; i < maxn; i++)
-			for (int s = 0; s < 3; s++)
+			for (int s = 0; s < nsrc; s++)
 				if (i < src[s].n && !vlist_has(&all, src[s].v[i].id)) vlist_push(&all, &src[s].v[i]);
-		for (int s = 0; s < 3; s++) vlist_free(&src[s]);
+		for (int s = 0; s < nsrc; s++) vlist_free(&src[s]);
 		if (!strcmp(feed, "most_viewed") || !strcmp(feed, "top_rated") || !strcmp(feed, "top_favorites")) sort_videos(&all, cmp_views);
 		else if (!strcmp(feed, "most_recent")) sort_videos(&all, cmp_date);
 		int days = !strcmp(when, "today") ? 1 : !strcmp(when, "this_week") ? 7 : !strcmp(when, "this_month") ? 31 : 0;

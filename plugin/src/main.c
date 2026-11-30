@@ -21,6 +21,7 @@
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   play=1        play videos from the plugin (0 = from the server)
  *   region=US     region for feeds and search
+ *   topics=cars,car review,technology,tech review   signed-out home feed (searches)
  *   hd=1  ryd=1  workers=4  heap_mb=10 (most memory the core may hold at once)
  *   rewrite_callback=1
  *   log=0
@@ -61,6 +62,7 @@ static char g_host[128] = "192.168.1.2";
 static unsigned short g_port = 8787;
 static int g_rewrite_cb = 1;
 static int g_log = 0;
+static int g_ssl_extra_kb = 192; /* SceSsl pool on top of the app's (config ssl_extra_kb) */
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
 static int g_heap_mb = 10;
@@ -151,6 +153,12 @@ static void load_config(void) {
 				else if (s_ieq_n(key, "hd", 3)) ytc_cfg.hd = (val[0] == '1');
 				else if (s_ieq_n(key, "ryd", 4)) ytc_cfg.ryd = (val[0] == '1');
 				else if (s_ieq_n(key, "play", 5)) ytc_cfg.play = (val[0] == '1');
+				else if (s_ieq_n(key, "ssl_extra_kb", 13)) {
+					int k = 0;
+					for (char *q = val; *q >= '0' && *q <= '9'; q++) k = k * 10 + (*q - '0');
+					if (k <= 1024) g_ssl_extra_kb = k;
+				}
+				else if (s_ieq_n(key, "topics", 7)) s_copy(ytc_cfg.topics, val, sizeof(ytc_cfg.topics));
 				else if (s_ieq_n(key, "enrich", 7)) ytc_cfg.enrich = (val[0] == '1');
 				else if (s_ieq_n(key, "workers", 8)) { int w = val[0] - '0'; if (w >= 1 && w <= 8) ytc_cfg.workers = w; }
 				else if (s_ieq_n(key, "heap_mem", 9))
@@ -599,7 +607,23 @@ static void install_diag_hooks(void) {
 	log_printf("[pdl] diagnostic hooks: %08x %08x %08x %08x %08x", hk_d_check, hk_d_info, hk_d_state, hk_d_done, hk_d_open);
 }
 
+/* More TLS connections: the app gives SceSsl a 320 KB pool, which holds about three
+ * connections next to its own. A larger pool lets the core fetch a long video's
+ * fragment headers 5 at a time (loading a 40-minute video took ~17 s). */
+static tai_hook_ref_t ref_sslinit;
+static SceUID hk_sslinit = -1;
+static int hook_sceSslInit(SceSize pool) {
+	SceSize want = pool + (SceSize)g_ssl_extra_kb * 1024;
+	int r = TAI_CONTINUE(int, ref_sslinit, want);
+	if (r < 0 && want != pool) { log_printf("[ssl] init with %u KB failed (%08x), keeping %u KB", (unsigned)(want >> 10), r, (unsigned)(pool >> 10)); return TAI_CONTINUE(int, ref_sslinit, pool); }
+	log_printf("[ssl] pool %u KB (app asked for %u KB) -> %08x", (unsigned)(want >> 10), (unsigned)(pool >> 10), r);
+	if (r >= 0 && g_ssl_extra_kb >= 160) ytc_cfg.net_conns = 5;
+	return r;
+}
+
 static void install_http_hooks(void) {
+	if (hk_sslinit < 0 && g_ssl_extra_kb > 0)
+		hk_sslinit = taiHookFunctionImport(&ref_sslinit, TAI_MAIN_MODULE, 0xCAF5F2E9, 0x3C733316, hook_sceSslInit);
 	try_hook(&hk_conn_url, &ref_conn_url, NID_sceHttpCreateConnectionWithURL, hook_sceHttpCreateConnectionWithURL, "sceHttpCreateConnectionWithURL");
 	try_hook(&hk_req_url, &ref_req_url, NID_sceHttpCreateRequestWithURL, hook_sceHttpCreateRequestWithURL, "sceHttpCreateRequestWithURL");
 	try_hook(&hk_conn, &ref_conn, NID_sceHttpCreateConnection, hook_sceHttpCreateConnection, "sceHttpCreateConnection");
@@ -654,7 +678,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.7.6 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.7.7 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
@@ -682,6 +706,7 @@ int module_start(SceSize args, void *argp) {
 
 int module_stop(SceSize args, void *argp) {
 	if (hk_memblock >= 0) taiHookRelease(hk_memblock, ref_memblock);
+	if (hk_sslinit >= 0) taiHookRelease(hk_sslinit, ref_sslinit);
 	if (hk_d_check >= 0) taiHookRelease(hk_d_check, ref_d_check);
 	if (hk_d_info >= 0) taiHookRelease(hk_d_info, ref_d_info);
 	if (hk_d_state >= 0) taiHookRelease(hk_d_state, ref_d_state);

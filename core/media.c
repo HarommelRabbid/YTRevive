@@ -73,21 +73,47 @@ static unsigned be32(const unsigned char *p) { return (unsigned)p[0] << 24 | p[1
 static unsigned long long be64(const unsigned char *p) { return (unsigned long long)be32(p) << 32 | be32(p + 4); }
 static unsigned be16(const unsigned char *p) { return p[0] << 8 | p[1]; }
 
-static void put32(buf *b, unsigned v) { char c[4] = {(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v}; buf_put(b, c, 4); }
+/* The moov is written in two kinds of passes: "count" passes compute every box size
+ * and table length without keeping the bytes, then one "stream" pass writes the bytes
+ * straight to the scratch file in 64 KB pieces, with the sizes already known. A long
+ * video's moov is megabytes, and the Vita has no memory to spare for it while a video
+ * plays. Placeholders (box sizes, entry counts) are numbered in write order, which is
+ * the same in every pass. */
+#define WSLOTS 256
+static struct {
+	int stream;                  /* 0 = count, 1 = write to head.bin */
+	long long base;              /* bytes before b->len */
+	int slot_n, err;
+	unsigned val[WSLOTS];
+	long long start[WSLOTS];
+} W;
+static long long wpos(buf *b) { return W.base + b->len; }
+static void wflush(buf *b, int force) {
+	if (b->cap < 0) { W.err = 1; return; }
+	if (b->len < 64 * 1024 && !force) return;
+	if (W.stream && b->len > 0 && ytc_file_append("head.bin", b->p, b->len) < 0) W.err = 1;
+	W.base += b->len;
+	b->len = 0;
+}
+static void put32(buf *b, unsigned v) { char c[4] = {(char)(v >> 24), (char)(v >> 16), (char)(v >> 8), (char)v}; buf_put(b, c, 4); wflush(b, 0); }
 static void put16(buf *b, unsigned v) { char c[2] = {(char)(v >> 8), (char)v}; buf_put(b, c, 2); }
 static void put64(buf *b, unsigned long long v) { put32(b, (unsigned)(v >> 32)); put32(b, (unsigned)v); }
 static void putz(buf *b, int n) { while (n--) buf_putc(b, 0); }
-static int box_begin(buf *b, const char *type) { int at = b->len; put32(b, 0); buf_put(b, type, 4); return at; }
+static int hold32(buf *b) {
+	int k = W.slot_n++;
+	if (k >= WSLOTS) { W.err = 1; put32(b, 0); return 0; }
+	W.start[k] = wpos(b);
+	put32(b, W.stream ? W.val[k] : 0);
+	return k;
+}
+static void fill32(buf *b, int k, unsigned v) { (void)b; if (!W.stream && k < WSLOTS) W.val[k] = v; }
+static int box_begin(buf *b, const char *type) { int k = hold32(b); buf_put(b, type, 4); return k; }
 static int fbox_begin(buf *b, const char *type, int version, unsigned flags) {
 	int at = box_begin(b, type);
 	put32(b, (unsigned)version << 24 | flags);
 	return at;
 }
-static void box_end(buf *b, int at) {
-	unsigned n = (unsigned)(b->len - at);
-	unsigned char *p = (unsigned char *)b->p + at;
-	p[0] = (unsigned char)(n >> 24); p[1] = (unsigned char)(n >> 16); p[2] = (unsigned char)(n >> 8); p[3] = (unsigned char)n;
-}
+static void box_end(buf *b, int k) { if (k < WSLOTS) fill32(b, k, (unsigned)(wpos(b) - W.start[k])); }
 
 /* iterate child boxes of [p, end): returns pointer to box or 0; *type, *size, *hdr */
 static const unsigned char *box_find(const unsigned char *p, const unsigned char *end, const char *type, unsigned long long *size, int *hdr) {
@@ -295,8 +321,7 @@ static void write_stbl(buf *b, mtrack *t, const mchunk *c, int nc, int ti, int c
 	int stbl = box_begin(b, "stbl");
 	buf_put(b, t->stsd, t->stsd_len);
 	/* stts */
-	int at = fbox_begin(b, "stts", 0, 0), cnt_at = b->len;
-	put32(b, 0);
+	int at = fbox_begin(b, "stts", 0, 0), cnt_at = hold32(b);
 	unsigned entries = 0, run = 0, last = 0;
 	for (int i = 0; i < t->nf; i++)
 		for (int k = 0; k < t->f[i].ns; k++) {
@@ -306,14 +331,14 @@ static void write_stbl(buf *b, mtrack *t, const mchunk *c, int nc, int ti, int c
 			run = 1; last = d;
 		}
 	if (run) { put32(b, run); put32(b, last); entries++; }
-	{ unsigned char *p = (unsigned char *)b->p + cnt_at; p[0] = entries >> 24; p[1] = entries >> 16; p[2] = entries >> 8; p[3] = entries; }
+	fill32(b, cnt_at, entries);
 	box_end(b, at);
 	/* ctts (shifted so all offsets are >= 0) */
 	int min_cts = 0, any_cts = 0;
 	for (int i = 0; i < t->nf; i++)
 		for (int k = 0; k < t->f[i].ns; k++) { int o = t->f[i].s[k].cts; if (o) any_cts = 1; if (o < min_cts) min_cts = o; }
 	if (any_cts) {
-		at = fbox_begin(b, "ctts", 0, 0); cnt_at = b->len; put32(b, 0);
+		at = fbox_begin(b, "ctts", 0, 0); cnt_at = hold32(b);
 		entries = 0; run = 0; int lastc = 0;
 		for (int i = 0; i < t->nf; i++)
 			for (int k = 0; k < t->f[i].ns; k++) {
@@ -323,7 +348,7 @@ static void write_stbl(buf *b, mtrack *t, const mchunk *c, int nc, int ti, int c
 				run = 1; lastc = o;
 			}
 		if (run) { put32(b, run); put32(b, (unsigned)lastc); entries++; }
-		{ unsigned char *p = (unsigned char *)b->p + cnt_at; p[0] = entries >> 24; p[1] = entries >> 16; p[2] = entries >> 8; p[3] = entries; }
+		fill32(b, cnt_at, entries);
 		box_end(b, at);
 	}
 	/* stss (video only; omitted when every sample is a keyframe) */
@@ -338,7 +363,7 @@ static void write_stbl(buf *b, mtrack *t, const mchunk *c, int nc, int ti, int c
 		}
 	}
 	/* stsc */
-	at = fbox_begin(b, "stsc", 0, 0); cnt_at = b->len; put32(b, 0);
+	at = fbox_begin(b, "stsc", 0, 0); cnt_at = hold32(b);
 	entries = 0;
 	unsigned chunk_no = 0, prev = 0;
 	for (int i = 0; i < nc; i++) {
@@ -346,21 +371,21 @@ static void write_stbl(buf *b, mtrack *t, const mchunk *c, int nc, int ti, int c
 		chunk_no++;
 		if (c[i].ns != prev) { put32(b, chunk_no); put32(b, c[i].ns); put32(b, 1); entries++; prev = c[i].ns; }
 	}
-	{ unsigned char *p = (unsigned char *)b->p + cnt_at; p[0] = entries >> 24; p[1] = entries >> 16; p[2] = entries >> 8; p[3] = entries; }
+	fill32(b, cnt_at, entries);
 	box_end(b, at);
 	/* stsz */
 	at = fbox_begin(b, "stsz", 0, 0); put32(b, 0); put32(b, (unsigned)t->nsamples);
 	for (int i = 0; i < t->nf; i++) for (int k = 0; k < t->f[i].ns; k++) put32(b, t->f[i].s[k].size & ~SYNC);
 	box_end(b, at);
 	/* stco / co64: absolute offsets in the output, filled from the chunk list */
-	at = fbox_begin(b, co64 ? "co64" : "stco", 0, 0); cnt_at = b->len; put32(b, 0);
+	at = fbox_begin(b, co64 ? "co64" : "stco", 0, 0); cnt_at = hold32(b);
 	entries = 0;
 	for (int i = 0; i < nc; i++) {
 		if (c[i].t != ti) continue;
 		if (co64) put64(b, (unsigned long long)c[i].out); else put32(b, (unsigned)c[i].out);
 		entries++;
 	}
-	{ unsigned char *p = (unsigned char *)b->p + cnt_at; p[0] = entries >> 24; p[1] = entries >> 16; p[2] = entries >> 8; p[3] = entries; }
+	fill32(b, cnt_at, entries);
 	box_end(b, at);
 	box_end(b, stbl);
 }
@@ -398,47 +423,63 @@ static void write_trak(buf *b, mtrack *t, int ti, const mchunk *c, int nc, int c
 	box_end(b, trak);
 }
 
-/* builds ftyp + moov + mdat header; chunk offsets depend on the moov size, so it's written twice */
+/* one pass over ftyp + moov + mdat header; returns the moov size */
+static long long head_pass(ytc_media *m, buf *b, long long moov_len, int large, unsigned long long mdat_payload) {
+	W.base = 0;
+	W.slot_n = 0;
+	b->len = 0;
+	int at = box_begin(b, "ftyp");
+	buf_put(b, "mp42", 4); put32(b, 0); buf_put(b, "isommp42avc1", 12);
+	box_end(b, at);
+	long long data = wpos(b) + moov_len + (large ? 16 : 8);
+	int co64 = data + (long long)mdat_payload > 0xFFFFFFFFll;
+	for (int i = 0; i < m->nc; i++) { m->c[i].out = data; data += m->c[i].len; }
+	int moov = box_begin(b, "moov");
+	long long moov_at = W.start[moov];
+	unsigned long long dur_ms = 0;
+	for (int ti = 0; ti < 2; ti++) {
+		unsigned long long d = m->t[ti].duration * 1000 / (m->t[ti].timescale ? m->t[ti].timescale : 1);
+		if (d > dur_ms) dur_ms = d;
+	}
+	at = fbox_begin(b, "mvhd", 0, 0);
+	put32(b, 0); put32(b, 0); put32(b, 1000); put32(b, (unsigned)dur_ms); put32(b, 0x10000); put16(b, 0x0100); putz(b, 10);
+	for (int i = 0; i < 9; i++) put32(b, MATRIX[i]);
+	putz(b, 24); put32(b, 3);
+	box_end(b, at);
+	for (int ti = 0; ti < 2; ti++) write_trak(b, &m->t[ti], ti, m->c, m->nc, co64);
+	box_end(b, moov);
+	long long moov_size = wpos(b) - moov_at;
+	if (large) { put32(b, 1); buf_put(b, "mdat", 4); put64(b, mdat_payload + 16); }
+	else { put32(b, (unsigned)(mdat_payload + 8)); buf_put(b, "mdat", 4); }
+	wflush(b, 1);
+	return moov_size;
+}
+
+/* builds ftyp + moov + mdat header into head.bin; chunk offsets depend on the moov
+ * size, so it's counted until that size is stable, then written */
 static int build_head(ytc_media *m) {
 	unsigned long long mdat_payload = 0;
 	for (int i = 0; i < m->nc; i++) mdat_payload += m->c[i].len;
 	int large = mdat_payload + 8 > 0xFFFFFFFFull;
-	int co64 = 0;
 	long long moov_len = 0;
 	buf b;
-	for (int pass = 0; pass < 3; pass++) {
-		buf_init(&b);
-		int at = box_begin(&b, "ftyp");
-		buf_put(&b, "mp42", 4); put32(&b, 0); buf_put(&b, "isommp42avc1", 12);
-		box_end(&b, at);
-		long long data = (long long)b.len + moov_len + (large ? 16 : 8);
-		co64 = data + (long long)mdat_payload > 0xFFFFFFFFll;
-		for (int i = 0; i < m->nc; i++) { m->c[i].out = data; data += m->c[i].len; }
-		int moov = box_begin(&b, "moov");
-		unsigned long long dur_ms = 0;
-		for (int ti = 0; ti < 2; ti++) {
-			unsigned long long d = m->t[ti].duration * 1000 / (m->t[ti].timescale ? m->t[ti].timescale : 1);
-			if (d > dur_ms) dur_ms = d;
-		}
-		at = fbox_begin(&b, "mvhd", 0, 0);
-		put32(&b, 0); put32(&b, 0); put32(&b, 1000); put32(&b, (unsigned)dur_ms); put32(&b, 0x10000); put16(&b, 0x0100); putz(&b, 10);
-		for (int i = 0; i < 9; i++) put32(&b, MATRIX[i]);
-		putz(&b, 24); put32(&b, 3);
-		box_end(&b, at);
-		for (int ti = 0; ti < 2; ti++) write_trak(&b, &m->t[ti], ti, m->c, m->nc, co64);
-		box_end(&b, moov);
-		if (!b.p) return -1; /* out of memory */
-		long long got = (long long)b.len - moov;
-		if (got == moov_len) break;
+	buf_init(&b);
+	memset(&W, 0, sizeof(W));
+	int ok = 0;
+	for (int pass = 0; pass < 4 && !W.err; pass++) {
+		long long got = head_pass(m, &b, moov_len, large, mdat_payload);
+		if (got == moov_len) { ok = 1; break; }
 		moov_len = got;
-		buf_free(&b);
 	}
-	if (!b.p) return -1; /* did not converge (can't happen: the second pass has the final size) */
-	if (large) { put32(&b, 1); buf_put(&b, "mdat", 4); put64(&b, mdat_payload + 16); }
-	else { put32(&b, (unsigned)(mdat_payload + 8)); buf_put(&b, "mdat", 4); }
-	if (!b.p) return -1;
-	m->head_len = b.len;
-	m->head = buf_take(&b);
+	if (ok && !W.err && ytc_file_write("head.bin", "", 0) == 0) {
+		W.stream = 1;
+		long long got = head_pass(m, &b, moov_len, large, mdat_payload);
+		if (got != moov_len) W.err = 1;
+	} else W.err = 1;
+	buf_free(&b);
+	if (W.err) return -1;
+	m->head = 0;
+	m->head_len = (int)W.base;
 	m->total = m->head_len + (long long)mdat_payload;
 	return 0;
 }
@@ -502,7 +543,7 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 	int k = 0;
 	for (int ti = 0; ti < 2; ti++)
 		for (int i = 0; i < m->t[ti].nf; i++) { jobs[k].t = &m->t[ti]; jobs[k].f = &m->t[ti].f[i]; args[k] = &jobs[k]; k++; }
-	ytc_parallel(fetch_moof, args, total, 3); /* the Vita keeps at most 3 TLS connections */
+	ytc_parallel(fetch_moof, args, total, ytc_cfg.net_conns > 0 ? ytc_cfg.net_conns : 3); /* the Vita's TLS budget */
 	ytc_free(jobs); ytc_free(args);
 	for (int ti = 0; ti < 2; ti++) {
 		mtrack *t = &m->t[ti];
@@ -570,10 +611,7 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 		src[ti] += len;
 		ts[ti] += d;
 	}
-	if (build_head(m) < 0) { mlog("moov: out of memory for", id, -1); media_free(m); return 0; }
-	/* the header (up to ~1 MB for a long video) goes to a scratch file: the decoder
-	 * needs nearly all memory while the video plays */
-	if (ytc_file_write("head.bin", m->head, m->head_len) == 0) { ytc_free(m->head); m->head = 0; }
+	if (build_head(m) < 0) { mlog("moov: out of memory or no scratch file for", id, -1); media_free(m); return 0; }
 	/* the per-sample tables are in the moov now */
 	for (int ti = 0; ti < 2; ti++) for (int i = 0; i < m->t[ti].nf; i++) { ytc_free(m->t[ti].f[i].s); m->t[ti].f[i].s = 0; }
 	buf lb; buf_init(&lb);

@@ -29,7 +29,8 @@ void ytc_log(const char *msg);           /* one line */
 void ytc_lock(void);                     /* global mutex for core caches */
 void ytc_unlock(void);
 /* scratch files (the remuxed MP4 header lives in one instead of in memory) */
-int ytc_file_write(const char *name, const void *data, int n);           /* 0 or <0 */
+int ytc_file_write(const char *name, const void *data, int n);           /* 0 or <0 (creates/truncates) */
+int ytc_file_append(const char *name, const void *data, int n);          /* 0 or <0 */
 int ytc_file_read(const char *name, long long off, void *dst, int n);    /* bytes read or <0 */
 void *ytc_mutex_new(void);               /* a separate (non-recursive) mutex */
 void ytc_mutex_lock(void *m);
@@ -47,6 +48,8 @@ typedef struct {
 	int enrich;         /* per-video metadata (description, exact views/date) */
 	int workers;        /* parallel requests for enrichment */
 	int play;           /* 1 = videos are remuxed by the core (/vp/ on gdata.youtube.com), 0 = served by `server` */
+	char topics[128];
+	int net_conns;      /* parallel connections the core may use (the platform's TLS budget) */   /* signed-out home feed: comma-separated searches (this week's most viewed) */
 } ytc_config;
 
 extern ytc_config ytc_cfg;
