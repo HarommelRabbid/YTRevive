@@ -116,7 +116,11 @@ void auth_start(ytc_response *resp) {
 	p->expires = ytc_now() + (ex > 0 ? ex : 1800);
 	char sid[20];
 	strcpy(sid, p->sid);
+	pending_t saved = *p;
+	saved.token = 0;
 	ytc_unlock();
+	/* the app is restarted when the browser comes back: keep the code on disk */
+	ytc_file_write("signin.dat", &saved, (int)sizeof(saved));
 	buf b; buf_init(&b);
 	buf_puts(&b, sid); buf_putc(&b, '\n');
 	buf_puts(&b, uc); buf_putc(&b, '\n');
@@ -195,7 +199,16 @@ void auth_token(ytc_response *resp, const char *body) {
 		for (int i = 0; i < 3; i++)
 			if (g_pending[i].sid[0] && !strcmp(g_pending[i].sid, val)) { p = g_pending[i]; memset(&g_pending[i], 0, sizeof(g_pending[i])); found = 1; break; }
 		ytc_unlock();
+		if (!found) { /* the app restarted after the browser: the code is in signin.dat */
+			pending_t d;
+			if (ytc_file_read("signin.dat", 0, &d, (int)sizeof(d)) == (int)sizeof(d) && d.sid[sizeof(d.sid) - 1] == 0 &&
+			    d.device_code[sizeof(d.device_code) - 1] == 0 && !strcmp(d.sid, val)) {
+				p = d; p.token = 0; found = 1;
+				ytc_log("[auth] sign-in code from signin.dat (the app was restarted)");
+			}
+		}
 		if (!found) { ytc_log("[auth] unknown sign-in code"); json_error(resp, 400, "invalid_grant"); return; }
+		ytc_file_write("signin.dat", "", 0); /* single use */
 		if (p.token) { /* approved while the sign-in page was polling */
 			buf b; buf_init(&b); buf_puts(&b, p.token); ytc_free(p.token);
 			ytc_log("[auth] signed in");
