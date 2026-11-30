@@ -217,6 +217,8 @@ static const char WEB_UA[] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWeb
 static const char TV_UA[] = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version";
 static const char VOS_UA[] = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 const char *it_vos_ua(void) { return VOS_UA; }
+static const char VR_UA[] = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+const char *it_vr_ua(void) { return VR_UA; }
 
 static cJSON *it_call_ex(int client, const char *endpoint, const char *body_inner, const char *token, int *http_status,
                          const char *fieldmask) {
@@ -234,6 +236,10 @@ static cJSON *it_call_ex(int client, const char *endpoint, const char *body_inne
 		ua = VOS_UA; cname = "101"; cver = "1.02";
 		buf_puts(&body, "\"clientName\":\"VISIONOS\",\"clientVersion\":\"1.02\",\"deviceMake\":\"Apple\","
 		                "\"deviceModel\":\"RealityDevice17,1\",\"osName\":\"visionOS\",\"osVersion\":\"26.5.23O471\"");
+	} else if (client == CLIENT_ANDROID_VR) {
+		ua = VR_UA; cname = "28"; cver = "1.65.10";
+		buf_puts(&body, "\"clientName\":\"ANDROID_VR\",\"clientVersion\":\"1.65.10\",\"deviceMake\":\"Oculus\","
+		                "\"deviceModel\":\"Quest 3\",\"androidSdkVersion\":32,\"osName\":\"Android\",\"osVersion\":\"12L\"");
 	} else {
 		ua = WEB_UA; cname = "1"; cver = "2.20251120.01.00";
 		buf_puts(&body, "\"clientName\":\"WEB\",\"clientVersion\":\"2.20251120.01.00\"");

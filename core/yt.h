@@ -36,7 +36,7 @@ long long parse_ago(const char *s);
 long long parse_date_text(const char *s);
 
 /* InnerTube */
-enum { CLIENT_WEB, CLIENT_TV, CLIENT_VISIONOS };
+enum { CLIENT_WEB, CLIENT_TV, CLIENT_VISIONOS, CLIENT_ANDROID_VR };
 cJSON *it_call(int client, const char *endpoint, const char *body_inner, const char *token, int *http_status);
 cJSON *it_search(const char *q, const char *params, const char *gl);
 cJSON *it_browse(const char *id, const char *params, const char *gl);
@@ -46,6 +46,7 @@ cJSON *it_next_mask(const char *video_id, const char *mask); /* X-Goog-FieldMask
 cJSON *it_browse_mask(const char *id, const char *mask);
 int it_has_visitor(void);
 void it_ensure_visitor(void);
+const char *it_vr_ua(void);       /* the android_vr client's (its stream URLs expect it) */
 const char *it_vos_ua(void);      /* User-Agent the visionos client's stream URLs expect */
 
 void extract_videos(const cJSON *root, vlist *out);

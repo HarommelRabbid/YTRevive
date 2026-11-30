@@ -37,6 +37,7 @@ typedef struct {
 
 typedef struct {
 	char *url;
+	const char *ua; /* User-Agent the stream URL expects (the client that gave it) */
 	int itag, video;
 	unsigned timescale, width, height, track_id;
 	char *stsd;
@@ -144,7 +145,7 @@ static void mlog(const char *fmt_a, const char *a, long long n) {
 static int fetch_range(mtrack *t, long long off, long long len, char **out, int *out_len) {
 	buf rng; buf_init(&rng);
 	buf_puts(&rng, "bytes="); buf_putll(&rng, off); buf_putc(&rng, '-'); buf_putll(&rng, off + len - 1);
-	ytc_header h[2] = {{"User-Agent", it_vos_ua()}, {"Range", rng.p}};
+	ytc_header h[2] = {{"User-Agent", t->ua ? t->ua : it_vos_ua()}, {"Range", rng.p}};
 	int st = 0, r = -1;
 	for (int attempt = 0; attempt < 3; attempt++) {
 		r = ytc_http("GET", t->url, h, 2, 0, 0, &st, out, out_len);
@@ -524,30 +525,37 @@ static ytc_media *build(const char *id, int hd) {
 	int skip = 0;
 	/* if a stream can't be read, the player response is fetched again (fresh stream
 	 * URLs) and the next quality is tried */
-	for (int attempt = 0; attempt < 2 && !res; attempt++) {
+	/* YouTube now refuses (403) some visionos stream URLs part-way through the file;
+	 * the android_vr client's URLs are the fallback */
+	static const int clients[3] = {CLIENT_VISIONOS, CLIENT_ANDROID_VR, CLIENT_VISIONOS};
+	for (int attempt = 0; attempt < 3 && !res; attempt++) {
+		int cl = clients[attempt];
+		if (attempt == 2 && !skip) break;
 		buf body; buf_init(&body);
 		buf_puts(&body, "\"videoId\":\""); buf_puts(&body, id); buf_puts(&body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true");
 		int st = 0;
-		cJSON *r = it_call(CLIENT_VISIONOS, "player", body.p, 0, &st);
+		cJSON *r = it_call(cl, "player", body.p, 0, &st);
 		buf_free(&body);
 		const char *ps = jstr(J(r, "playabilityStatus"), "status");
 		if (!r || !ps || strcmp(ps, "OK")) {
-			mlog("not playable:", ps ? ps : "no response", st);
+			mlog(cl == CLIENT_ANDROID_VR ? "not playable (android_vr):" : "not playable:", ps ? ps : "no response", st);
 			cJSON_Delete(r);
-			break;
+			continue;
 		}
 		const cJSON *af = J(J(r, "streamingData"), "adaptiveFormats");
 		ytc_media *m = ytc_malloc(sizeof(ytc_media));
 		if (!m) { cJSON_Delete(r); break; }
 		memset(m, 0, sizeof(*m));
 		long long idx_end[2];
-		idx_end[0] = pick(af, 1, hd, &m->t[0], skip);
+		idx_end[0] = pick(af, 1, hd, &m->t[0], attempt == 2 ? skip : 0);
 		idx_end[1] = pick(af, 0, 0, &m->t[1], 0);
 		cJSON_Delete(r);
-		if (idx_end[0] < 0 || idx_end[1] < 0) { mlog("no H.264/AAC streams for", id, -1); media_free(m); break; }
+		m->t[0].ua = m->t[1].ua = cl == CLIENT_ANDROID_VR ? it_vr_ua() : it_vos_ua();
+		if (idx_end[0] < 0 || idx_end[1] < 0) { mlog("no H.264/AAC streams for", id, -1); media_free(m); continue; }
 		int vitag = m->t[0].itag;
 		res = build_streams(m, idx_end, id, t0); /* frees m on failure */
-		if (!res) { skip = vitag; mlog("retrying with fresh stream URLs, without itag", 0, vitag); }
+		if (!res) { skip = vitag; mlog(attempt == 0 ? "retrying with the android_vr client" : "retrying with a lower quality than itag", 0, attempt == 0 ? -1 : vitag); }
+		else if (cl == CLIENT_ANDROID_VR) mlog("streams from the android_vr client", 0, -1);
 	}
 	return res;
 }
