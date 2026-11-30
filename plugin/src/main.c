@@ -491,7 +491,8 @@ static void install_diag_hooks(void) {
 	tai_module_info_t info;
 	info.size = sizeof(info);
 	if (taiGetModuleInfo(TAI_MAIN_MODULE, &info) < 0) return;
-	/* only for the build these offsets come from: compare each function's first 8 bytes.
+	/* only for the build these offsets come from: compare each function's first 6 bytes
+	 * (push + sub sp; the movw after them holds a relocated address).
 	 * Segment 0 starts 0x36b17c bytes before the import table in that build. */
 	static const struct { unsigned off; unsigned char b[8]; } F[3] = {
 		{0x2f96d8, {0x2d, 0xe9, 0xf0, 0x4f, 0xd1, 0xb0, 0x4c, 0xf6}},
@@ -506,7 +507,7 @@ static void install_diag_hooks(void) {
 	log_printf("[pdl] module info %08x, segment 0 at %p (imports at %p)", gr, seg0, (void *)info.imports_start);
 	if (gr < 0 || !seg0) return;
 	for (int i = 0; i < 3; i++)
-		for (int k = 0; k < 8; k++)
+		for (int k = 0; k < 6; k++)
 			if (seg0[F[i].off + k] != F[i].b[k]) {
 				const unsigned char *p = seg0 + F[i].off;
 				log_printf("[pdl] bytes at +%x: %02x%02x%02x%02x%02x%02x%02x%02x, not the 2.30 patch build: no diagnostic hooks", F[i].off,
@@ -574,7 +575,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.5 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.6 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
