@@ -56,6 +56,7 @@ void meta_get(const char *id, ytc_video *out);             /* enriched copy for 
 /* auth.c */
 void auth_start(ytc_response *resp);
 void auth_token(ytc_response *resp, const char *body);
+void auth_poll(ytc_response *resp, const char *sid);
 
 void remember_name(const char *name, const char *cid);
 

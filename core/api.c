@@ -1016,6 +1016,10 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 	if (get && !strcmp(u.path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
 	/* sign-in (auth.c) */
 	if (get && !strcmp(u.path, "/signin/start")) { if (!dry) auth_start(resp); return 1; }
+	if (get && !strcmp(u.path, "/signin/poll")) {
+		if (!dry) { char sid[24]; qget(u.query, "sid", sid, sizeof(sid)); auth_poll(resp, sid); }
+		return 1;
+	}
 	if (!get && !strcmp(u.path, "/o/oauth2/token")) { if (!dry) auth_token(resp, body); return 1; }
 	if (ytc_cfg.play && (get || !strcmp(method, "HEAD")) && !strcmp(s[0], "vp") && strlen(s[1]) == 11 && s[2][0]) {
 		if (!dry) video(resp, s[1], (int)ytc_atoll(s[2]), !get, range);

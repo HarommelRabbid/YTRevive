@@ -17,7 +17,7 @@
 #define DEVICE_URL "https://oauth2.googleapis.com/device/code"
 #define TOKEN_URL "https://oauth2.googleapis.com/token"
 
-typedef struct { char sid[20]; char device_code[160]; int interval; long long expires; } pending_t;
+typedef struct { char sid[20]; char device_code[160]; int interval; long long expires; char *token; /* JSON for the app, once approved */ } pending_t;
 static pending_t g_pending[3];
 static int g_pending_next;
 
@@ -78,6 +78,8 @@ static void json_error(ytc_response *r, int status, const char *err) {
 	text_resp(r, status, "application/json", &b);
 }
 
+static void token_json(ytc_response *resp, const cJSON *g, const char *refresh);
+
 /* GET /signin/start -> "sid\nuser_code\nverification_url\n" (text) or 502 */
 void auth_start(ytc_response *resp) {
 	static unsigned seq;
@@ -104,6 +106,7 @@ void auth_start(ytc_response *resp) {
 	}
 	ytc_lock();
 	pending_t *p = &g_pending[g_pending_next++ % 3];
+	ytc_free(p->token);
 	memset(p, 0, sizeof(*p));
 	for (int i = 0; i < 16; i++) p->sid[i] = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[(unsigned)(devid[i * 2] * 31 + devid[i * 2 + 1] + i) & 31];
 	strcpy(p->device_code, dc);
@@ -137,6 +140,48 @@ static void token_json(ytc_response *resp, const cJSON *g, const char *refresh) 
 	text_resp(resp, 200, "application/json", &b);
 }
 
+static void device_form(buf *f, const char *device_code) {
+	form_put(f, "client_id", TV_CLIENT_ID);
+	form_put(f, "client_secret", TV_CLIENT_SECRET);
+	form_put(f, "device_code", device_code);
+	form_put(f, "grant_type", "urn:ietf:params:oauth:grant-type:device_code");
+}
+
+/* GET /signin/poll?sid=X (the sign-in page asks every few seconds): one check with
+ * Google -> "ok" (tokens kept for the app's code exchange), "pending" or "error ..." */
+void auth_poll(ytc_response *resp, const char *sid) {
+	char dc[160] = "";
+	ytc_lock();
+	pending_t *p = 0;
+	for (int i = 0; i < 3; i++) if (g_pending[i].sid[0] && !strcmp(g_pending[i].sid, sid)) p = &g_pending[i];
+	int have = p && p->token;
+	if (p) strcpy(dc, p->device_code);
+	ytc_unlock();
+	buf b; buf_init(&b);
+	if (!p) { buf_puts(&b, "error expired"); text_resp(resp, 200, "text/plain", &b); return; }
+	if (have) { buf_puts(&b, "ok"); text_resp(resp, 200, "text/plain", &b); return; }
+	buf f; buf_init(&f);
+	device_form(&f, dc);
+	int st = 0;
+	cJSON *r = post_form(TOKEN_URL, f.p, &st);
+	buf_free(&f);
+	const char *err = jstr(r, "error");
+	if (r && jstr(r, "access_token")) {
+		ytc_response t;
+		memset(&t, 0, sizeof(t));
+		token_json(&t, r, 0);
+		ytc_lock();
+		for (int i = 0; i < 3; i++) if (!strcmp(g_pending[i].sid, sid)) { ytc_free(g_pending[i].token); g_pending[i].token = t.body; t.body = 0; }
+		ytc_unlock();
+		ytc_free(t.body);
+		ytc_log("[auth] approved");
+		buf_puts(&b, "ok");
+	} else if (!err || !strcmp(err, "authorization_pending") || !strcmp(err, "slow_down")) buf_puts(&b, "pending");
+	else { buf_puts(&b, "error "); buf_puts(&b, err); }
+	cJSON_Delete(r);
+	text_resp(resp, 200, "text/plain", &b);
+}
+
 /* POST /o/oauth2/token from the app */
 void auth_token(ytc_response *resp, const char *body) {
 	char grant[64], val[512];
@@ -151,6 +196,12 @@ void auth_token(ytc_response *resp, const char *body) {
 			if (g_pending[i].sid[0] && !strcmp(g_pending[i].sid, val)) { p = g_pending[i]; memset(&g_pending[i], 0, sizeof(g_pending[i])); found = 1; break; }
 		ytc_unlock();
 		if (!found) { ytc_log("[auth] unknown sign-in code"); json_error(resp, 400, "invalid_grant"); return; }
+		if (p.token) { /* approved while the sign-in page was polling */
+			buf b; buf_init(&b); buf_puts(&b, p.token); ytc_free(p.token);
+			ytc_log("[auth] signed in");
+			text_resp(resp, 200, "application/json", &b);
+			return;
+		}
 		buf f; buf_init(&f);
 		form_put(&f, "client_id", TV_CLIENT_ID);
 		form_put(&f, "client_secret", TV_CLIENT_SECRET);

@@ -463,6 +463,10 @@ int ytc_http(const char *method, const char *url, const ytc_header *hdrs, int nh
 		ytr_log(m);
 		H.https_disable(1);
 		if (r == (int)0x80435022 || r == (int)0x80431075) { /* SSL pool exhausted: give idle connections back, let it settle */
+			if (r == (int)0x80435022 && ytc_cfg.net_conns > 3) { /* and use one connection fewer from now on */
+				ytc_cfg.net_conns--;
+				char m2[64]; sceClibSnprintf(m2, sizeof(m2), "[core] SSL memory full: %d connections from now on", ytc_cfg.net_conns); ytr_log(m2);
+			}
 			ytc_lock();
 			close_idle_locked(1);
 			ytc_unlock();
