@@ -154,6 +154,10 @@ static int fetch_range(mtrack *t, long long off, long long len, char **out, int 
 	}
 	buf_free(&rng);
 	if (r >= 0 && st != 206 && st != 200) r = -st;
+	if (r < 0) {
+		static int logged;
+		if (logged++ < 6) mlog("googlevideo request failed: HTTP status or error", 0, r < 0 && st ? st : r);
+	}
 	return r;
 }
 
@@ -516,34 +520,35 @@ static ytc_media *build_streams(ytc_media *m, long long idx_end[2], const char *
 static ytc_media *build(const char *id, int hd) {
 	long long t0 = ytc_now();
 	it_ensure_visitor(); /* the visionos client needs visitorData */
-	buf body; buf_init(&body);
-	buf_puts(&body, "\"videoId\":\""); buf_puts(&body, id); buf_puts(&body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true");
-	int st = 0;
-	cJSON *r = it_call(CLIENT_VISIONOS, "player", body.p, 0, &st);
-	buf_free(&body);
-	const char *ps = jstr(J(r, "playabilityStatus"), "status");
-	if (!r || !ps || strcmp(ps, "OK")) {
-		mlog("not playable:", ps ? ps : "no response", st);
-		cJSON_Delete(r);
-		return 0;
-	}
-	/* if a stream can't be read (a fragment header fails), the next quality is tried */
-	const cJSON *af = J(J(r, "streamingData"), "adaptiveFormats");
 	ytc_media *res = 0;
 	int skip = 0;
+	/* if a stream can't be read, the player response is fetched again (fresh stream
+	 * URLs) and the next quality is tried */
 	for (int attempt = 0; attempt < 2 && !res; attempt++) {
+		buf body; buf_init(&body);
+		buf_puts(&body, "\"videoId\":\""); buf_puts(&body, id); buf_puts(&body, "\",\"contentCheckOk\":true,\"racyCheckOk\":true");
+		int st = 0;
+		cJSON *r = it_call(CLIENT_VISIONOS, "player", body.p, 0, &st);
+		buf_free(&body);
+		const char *ps = jstr(J(r, "playabilityStatus"), "status");
+		if (!r || !ps || strcmp(ps, "OK")) {
+			mlog("not playable:", ps ? ps : "no response", st);
+			cJSON_Delete(r);
+			break;
+		}
+		const cJSON *af = J(J(r, "streamingData"), "adaptiveFormats");
 		ytc_media *m = ytc_malloc(sizeof(ytc_media));
-		if (!m) break;
+		if (!m) { cJSON_Delete(r); break; }
 		memset(m, 0, sizeof(*m));
 		long long idx_end[2];
 		idx_end[0] = pick(af, 1, hd, &m->t[0], skip);
 		idx_end[1] = pick(af, 0, 0, &m->t[1], 0);
+		cJSON_Delete(r);
 		if (idx_end[0] < 0 || idx_end[1] < 0) { mlog("no H.264/AAC streams for", id, -1); media_free(m); break; }
 		int vitag = m->t[0].itag;
 		res = build_streams(m, idx_end, id, t0); /* frees m on failure */
-		if (!res) { skip = vitag; mlog("retrying without itag", 0, vitag); }
+		if (!res) { skip = vitag; mlog("retrying with fresh stream URLs, without itag", 0, vitag); }
 	}
-	cJSON_Delete(r);
 	return res;
 }
 
