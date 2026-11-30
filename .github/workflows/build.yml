@@ -1,0 +1,54 @@
+name: Build
+
+# Every push builds ytrevive.suprx (download it from the run's artifacts).
+# Pushing a tag (CalVer, e.g. 26-11-30) also publishes a GitHub release with the
+# plugin, the example config and docs/release-notes/<tag>.md as its text.
+on:
+  push:
+    branches: [main]
+    tags: ['*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: vitasdk/vitasdk:latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Version
+        id: ver
+        shell: sh
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) v="$GITHUB_REF_NAME" ;;
+            *) v="dev-$(echo "$GITHUB_SHA" | cut -c1-7)" ;;
+          esac
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      - name: Build
+        shell: sh
+        run: |
+          cmake -S plugin -B build -DCMAKE_BUILD_TYPE=Release -DYTR_VERSION="${{ steps.ver.outputs.version }}"
+          cmake --build build
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ytrevive-${{ steps.ver.outputs.version }}
+          path: |
+            build/ytrevive.suprx
+            plugin/config.txt.example
+
+      - name: Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: ${{ github.ref_name }}
+          body_path: docs/release-notes/${{ github.ref_name }}.md
+          files: |
+            build/ytrevive.suprx
+            plugin/config.txt.example

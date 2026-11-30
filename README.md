@@ -57,7 +57,9 @@ Before reporting a problem, check the log for your account name or e-mail addres
 
 ## Building
 
-With VitaSDK: `cd plugin && mkdir build && cd build && cmake .. && make`
+Every push to GitHub builds `ytrevive.suprx` with the official VitaSDK (`.github/workflows/build.yml`); download it from the run's artifacts. Releases use CalVer (`YY-MM-DD`): pushing a tag such as `26-11-30` publishes a release with the plugin, the example config and `docs/release-notes/<tag>.md`.
+
+With VitaSDK: `cmake -S plugin -B build -DYTR_VERSION=26-11-30 && cmake --build build`
 
 Without a full VitaSDK: `arm-none-eabi-gcc` plus the `vita-toolchain` host tools (`vita-elf-create`, `vita-make-fself`), import stubs generated with `vita-libs-gen`, and `make -f Makefile.standalone VITAHEADERS=… TAIHEN=… STUBS=…`.
 
@@ -70,5 +72,9 @@ See `docs/ANALYSIS.md` for the reverse-engineering notes.
 * [cJSON](https://github.com/DaveGamble/cJSON) (MIT, `core/cJSON.LICENSE`).
 * [Return YouTube Dislike](https://returnyoutubedislike.com/) for dislike estimates.
 * taiHEN and VitaSDK.
+
+## License
+
+YTRevive is free software under the GNU General Public License v3.0 (`LICENSE`). cJSON keeps its own MIT license.
 
 YTRevive isn't affiliated with Google, YouTube or Sony.

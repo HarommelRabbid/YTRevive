@@ -38,6 +38,10 @@
 
 #include <psp2/kernel/processmgr.h>
 #include "../../core/ytc.h"
+
+#ifndef YTR_VERSION
+#define YTR_VERSION "26-11-30" /* CalVer: YY-MM-DD of the release */
+#endif
 #include <psp2/kernel/modulemgr.h>
 #include <psp2/kernel/sysmem.h>
 #include <psp2/kernel/threadmgr.h>
@@ -835,7 +839,7 @@ int module_start(SceSize args, void *argp) {
 
 	load_config();
 	parse_server();
-	log_printf("YTRevive 2.0.8 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
+	log_printf("YTRevive " YTR_VERSION " loaded%s%s", g_server[0] ? ", server=" : "", g_server);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

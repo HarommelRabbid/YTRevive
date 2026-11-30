@@ -29,4 +29,9 @@ target_link_libraries(ytrevive
 )
 set_target_properties(ytrevive PROPERTIES LINK_FLAGS "-nostdlib")
 
+# version shown in the log (CalVer, YY-MM-DD); main.c has a default
+if(DEFINED YTR_VERSION)
+  target_compile_definitions(ytrevive PRIVATE YTR_VERSION="${YTR_VERSION}")
+endif()
+
 vita_create_self(ytrevive.suprx ytrevive CONFIG exports.yml UNSAFE)
