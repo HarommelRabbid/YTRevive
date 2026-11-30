@@ -172,7 +172,19 @@ static void try_hook(SceUID *uid, tai_hook_ref_t *ref, uint32_t nid, const void 
 	if (r >= 0) {
 		*uid = r;
 		log_printf("hooked %s (%08x)", name, r);
+		return;
 	}
+	if (r == (SceUID)0x9001000A) return; /* SceHttp not loaded yet: retried after the next sysmodule load */
+	/* The import hook can fail even though the app imports the function (seen with
+	 * sceHttpCreateRequest, which the app uses for every gdata request). Hook the
+	 * function in SceLibHttp itself instead. Not for the two *WithURL calls: the
+	 * core calls those directly and must not be redirected. */
+	SceUID e = -1;
+	if (nid != NID_sceHttpCreateConnectionWithURL && nid != NID_sceHttpCreateRequestWithURL) {
+		e = taiHookFunctionExport(ref, "SceLibHttp", NID_LIB_SCEHTTP, nid, fn);
+		if (e >= 0) *uid = e;
+	}
+	log_printf("hook %s: import %08x, export %08x", name, r, e);
 }
 #include "vhttp.h"
 
@@ -463,7 +475,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.5.1 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.5.2 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
