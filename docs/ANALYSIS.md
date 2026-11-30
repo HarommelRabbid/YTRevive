@@ -45,4 +45,4 @@ Using `sce::Xml::Dom::Document::getElementsByTagName` with **qualified names**:
 
 ## Playback
 
-The player downloads progressively through PAF `HttpFile` into `cache0:pdl_cache.mp4` after a `HEAD` and a free-space check (`FreeSpaceCheckForPlayJobItem`), so responses need an exact `Content-Length` and Range support, and the MP4 must be playable from the start (moov first). Today's YouTube still has progressive itag 18. 720p only exists as separate DASH video/audio, hence the server-side remux.
+The player downloads progressively through PAF `HttpFile` into `cache0:pdl_cache.mp4` after a `HEAD` and a free-space check (`FreeSpaceCheckForPlayJobItem`), so responses need an exact `Content-Length` and Range support, and the MP4 must be playable from the start (moov first). Today's YouTube still has progressive itag 18. 720p only exists as separate DASH video/audio, hence the on-the-fly remux (core/media.c).

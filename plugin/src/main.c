@@ -59,10 +59,10 @@
 /* ------------------------------------------------------------------ */
 /* config + logging                                                    */
 /* ------------------------------------------------------------------ */
-static char g_server[160] = "http://192.168.1.2:8787"; /* scheme://host[:port], no trailing slash */
+static char g_server[160] = ""; /* optional, for development: scheme://host[:port] of a GData bridge for requests the plugin does not answer */
 static void log_printf(const char *fmt, ...);
 #include "rewrite.h"
-static char g_host[128] = "192.168.1.2";
+static char g_host[128] = "";
 static unsigned short g_port = 8787;
 static int g_rewrite_cb = 1;
 static int g_log = 0;
@@ -90,6 +90,7 @@ static void log_printf(const char *fmt, ...) {
 void ytr_log(const char *msg) { log_printf("%s", msg); }
 
 static void parse_server(void) {
+	if (!g_server[0]) return;
 	/* The bridge server only speaks plain HTTP; a TLS handshake against it shows up
 	 * as "Bad line ending, expected CRLF" on the server and an SSL error on the Vita. */
 	if (s_starts(g_server, "https://")) {
@@ -264,7 +265,7 @@ static int hook_sceHttpSendRequest(int reqId, const void *data, unsigned int siz
 
 
 static int hook_sceHttpCreateConnection(int tmplId, const char *serverName, const char *scheme, unsigned short port, int enableKeepalive) {
-	if (serverName && host_is_redirected(serverName, s_len(serverName))) {
+	if (serverName && g_server[0] && host_is_redirected(serverName, s_len(serverName))) {
 		log_printf("[http] connection %s://%s:%u -> %s:%u", scheme ? scheme : "?", serverName, port, g_host, g_port);
 		int r = TAI_CONTINUE(int, ref_conn, tmplId, g_host, s_starts(g_server, "https://") ? "https" : "http", g_port, enableKeepalive);
 		conn_map_put(r, scheme, serverName, port, 0);
@@ -373,7 +374,7 @@ static int signin_page(BrowserCBParam *param, BrowserCBParam *np) {
 
 static int hook_launch_browser(BrowserCBParam *param) {
 	static const char auth_prefix[] = "https://accounts.google.com/o/oauth2/auth";
-	if (param && param->url && s_starts(param->url, auth_prefix) && g_core && g_signin_plugin) {
+	if (param && param->url && s_starts(param->url, auth_prefix) && g_core && (g_signin_plugin || !g_server[0])) {
 		BrowserCBParam np;
 		if (signin_page(param, &np)) {
 			/* first a short data: page (no server needed), then the page server */
@@ -392,7 +393,7 @@ static int hook_launch_browser(BrowserCBParam *param) {
 			return r;
 		}
 	}
-	if (param && param->url && s_starts(param->url, auth_prefix)) {
+	if (param && param->url && s_starts(param->url, auth_prefix) && g_server[0]) {
 		BrowserCBParam np = *param;
 		int pos = 0, ok = 1;
 		ok &= append_raw(g_browser_url, &pos, sizeof(g_browser_url), g_server);
@@ -784,7 +785,7 @@ int module_start(SceSize args, void *argp) {
 
 	load_config();
 	parse_server();
-	log_printf("YTRevive 1.9.9 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 2.0.0 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

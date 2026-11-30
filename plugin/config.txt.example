@@ -1,42 +1,34 @@
-# YTRevive plugin config -> copy to ux0:data/ytrevive/config.txt
-# Address of your YTRevive server, as reachable from the Vita (no trailing slash).
-server=http://192.168.1.50:8787
-# 1 = the sign-in browser returns through your server (recommended), 0 = through vitayt.dl.playstation.net
-rewrite_callback=1
-# 1 = write every redirected URL to ux0:data/ytrevive/log.txt (for troubleshooting)
-log=0
-# 1 = keep the player's video download (pdl_cache.mp4) in ux0:data/ytrevive/ instead of the app's small
-#     cache partition, so videos of any size can play (recommended)
-redirect_cache=1
+# YTRevive config: copy to ux0:data/ytrevive/config.txt (every line is optional)
 
-# --- 1.5: built-in bridge -------------------------------------------------------------------
-# 1 = feeds, search, related videos, comments and channel pages are answered by the plugin itself,
-#     straight from YouTube (no server involved). Video playback and sign-in still use the server.
-# 0 = send everything to the server, like 1.4
-core=1
-# 1 = videos are played from the plugin itself (YouTube's separate video and audio streams are
-#     combined into one MP4 on the fly; 360p = itag 134, 720p = itag 136, audio = itag 140)
-# 0 = videos come from the server, like 1.5
-play=1
-# Region for feeds and search: auto (the country the app asks for), or a code like US, GB, FR, etc.
+# Region for feeds and search: auto (the country the app asks for), or a code like US, GB, FR
 region=auto
-# Offer 720p (HD) streams
-hd=1
-# Likes/dislikes from Return YouTube Dislike
-ryd=1
-# Parallel requests while loading a page (1-8). Lower = less memory, slower pages.
-workers=4
 
 # Signed-out home feed: comma-separated searches (this week's most viewed videos for each)
 topics=cars,car review,technology,tech review
 
-# Extra SceSsl memory in KB (0 = keep the app's 320 KB). 192 lets the plugin use
-# 5 connections, which roughly halves the wait before a long video starts.
-ssl_extra_kb=192
-# Most memory the built-in bridge may use at once, in MB
-heap_mb=10
-# (1.7.1+) The plugin takes memory as it needs it and gives it back right away, because the
-# app's video decoder needs nearly all free memory while a video plays. heap_mb is the maximum.
+# Offer 720p (HD) videos (vertical videos play at 360p: the app's decoder is set up for landscape)
+hd=1
 
-# Sign in: plugin = in the plugin (device code shown in the browser), server = through the bridge server
-signin=plugin
+# Likes/dislikes from Return YouTube Dislike
+ryd=1
+
+# Full descriptions, exact dates and view counts in lists (one extra request per video)
+enrich=1
+
+# Parallel requests while loading a list (1-8). Lower = less memory, slower lists.
+workers=4
+
+# Most memory the plugin may hold at once, in MB. It takes memory only as it needs it and gives
+# it back right away: the app's video decoder needs nearly all free memory while a video plays.
+heap_mb=10
+
+# Extra memory for secure connections, in KB (0 = keep the app's 320 KB). 192 lets the plugin
+# use 5 connections; it drops to fewer by itself if that memory runs out.
+ssl_extra_kb=192
+
+# 1 = keep the video download (pdl_cache.mp4) in ux0:data/ytrevive/ instead of the app's small
+#     cache partition, so videos of any size can play (recommended)
+redirect_cache=1
+
+# 1 = write a detailed log to ux0:data/ytrevive/log.txt (for troubleshooting; it grows quickly)
+log=0

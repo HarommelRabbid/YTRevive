@@ -19,3 +19,4 @@ config.txt
 log.txt
 cookies.txt
 *.mp4
+core/host/dims

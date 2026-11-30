@@ -19,7 +19,7 @@ typedef struct {
 	int method;
 	char *url, *auth, *body;
 	int body_len;
-	int sent, counted, preload;
+	int sent, counted, preload, notfound;
 	long long pos;
 	ytc_response resp;
 	char range[64];
@@ -104,7 +104,11 @@ static int url_host_redirected(const char *url) {
 /* returns a virtual id, or 0 if the request is not for the core */
 static int vreq_create(int method, const char *url) {
 	if (!g_core || !url || !url_host_redirected(url)) return 0;
-	if (!ytc_wants(method_name(method), url)) return 0;
+	int notfound = 0;
+	if (!ytc_wants(method_name(method), url)) {
+		if (g_server[0]) return 0; /* a development server answers the rest */
+		notfound = 1;              /* no server: the plugin answers 404 itself (GData is gone) */
+	}
 	if (!core_ready()) return 0;
 	for (int i = 0; i < VREQ_SLOTS; i++) {
 		if (__sync_bool_compare_and_swap(&g_vreq[i].used, 0, 1)) {
@@ -113,6 +117,7 @@ static int vreq_create(int method, const char *url) {
 			v->url = ytc_strdup(url);
 			v->auth = v->body = 0;
 			v->body_len = v->sent = v->counted = v->preload = 0;
+			v->notfound = notfound;
 			v->pos = 0;
 			v->range[0] = 0;
 			sceClibMemset(&v->resp, 0, sizeof(v->resp));
@@ -255,7 +260,12 @@ static int vreq_send(vreq *v, const void *data, unsigned int size) {
 		if (v->body) { sceClibMemcpy(v->body, data, size); v->body[size] = 0; v->body_len = (int)size; }
 	}
 	unsigned int t0 = sceKernelGetProcessTimeLow();
-	if (v->preload) {
+	if (v->notfound) {
+		log_printf("[core] not handled: %s %s", method_name(v->method), v->url);
+		v->resp.handled = 1;
+		v->resp.status = 404;
+		v->resp.content_type = "text/plain";
+	} else if (v->preload) {
 		log_printf("[core] declined the app's preload of %s", v->url);
 		v->resp.handled = 1;
 		v->resp.status = 503;

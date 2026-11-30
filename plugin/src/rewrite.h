@@ -94,7 +94,7 @@ static char *urlbuf_get(void) {
 
 /* Returns either the original url or a rewritten copy. */
 static const char *rewrite_url(const char *url) {
-	if (!url) return url;
+	if (!url || !g_server[0]) return url;
 	const char *p;
 	if (s_starts(url, "http://")) p = url + 7;
 	else if (s_starts(url, "https://")) p = url + 8;
