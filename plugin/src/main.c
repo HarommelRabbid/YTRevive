@@ -656,6 +656,26 @@ static int hook_d_done(unsigned char *player, unsigned char *job, int status) {
 	log_printf("[pdl] -> player state %d, code %08x (ret %d)", *(int *)(player + 0x54), *(unsigned *)(player + 0x58), r);
 	return r;
 }
+/* Rating (to find the code that lights the Like/Dislike buttons):
+ *   0x2947b0  rating API (vtable method): who calls it (LR) and with what
+ *   0x294fa8  rating job: r2 = like (non-zero) / dislike (0) */
+static tai_hook_ref_t ref_d_rapi, ref_d_rjob;
+static SceUID hk_d_rapi = -1, hk_d_rjob = -1;
+static const unsigned char *g_seg0;
+static int hook_d_rapi(int a0, int a1, int a2, int a3) {
+	unsigned lr = (unsigned)__builtin_return_address(0);
+	log_printf("[rate] api(%08x, %08x, %08x, %08x) from +%x", a0, a1, a2, a3, lr - (unsigned)g_seg0);
+	int r = TAI_CONTINUE(int, ref_d_rapi, a0, a1, a2, a3);
+	log_printf("[rate] api -> %d", r);
+	return r;
+}
+static int hook_d_rjob(int a0, int a1, int a2, int a3) {
+	unsigned lr = (unsigned)__builtin_return_address(0);
+	log_printf("[rate] job value %08x from +%x", a2, lr - (unsigned)g_seg0);
+	int r = TAI_CONTINUE(int, ref_d_rjob, a0, a1, a2, a3);
+	log_printf("[rate] job -> %d", r);
+	return r;
+}
 /* 0x0be182: sets up cache0:pdl_cache.mp4 and the download */
 static int hook_d_open(int a0, int a1, int a2, int a3) {
 	log_printf("[pdl] download setup entered");
@@ -713,6 +733,15 @@ static void install_diag_hooks(void) {
 	hk_d_done = taiHookFunctionOffset(&ref_d_done, info.modid, 0, 0x0c2e62, 1, hook_d_done);
 	hk_d_open = taiHookFunctionOffset(&ref_d_open, info.modid, 0, 0x0be182, 1, hook_d_open);
 	log_printf("[pdl] diagnostic hooks: %08x %08x %08x %08x %08x", hk_d_check, hk_d_info, hk_d_state, hk_d_done, hk_d_open);
+	g_seg0 = seg0;
+	static const unsigned char rapi[6] = {0x2d, 0xe9, 0xf0, 0x43, 0x83, 0xb0}, rjob[6] = {0x2d, 0xe9, 0xf0, 0x41, 0x8e, 0xb0};
+	int ok = 1;
+	for (int k = 0; k < 6; k++) ok &= seg0[0x2947b0 + k] == rapi[k] && seg0[0x294fa8 + k] == rjob[k];
+	if (ok) {
+		hk_d_rapi = taiHookFunctionOffset(&ref_d_rapi, info.modid, 0, 0x2947b0, 1, hook_d_rapi);
+		hk_d_rjob = taiHookFunctionOffset(&ref_d_rjob, info.modid, 0, 0x294fa8, 1, hook_d_rjob);
+	}
+	log_printf("[rate] diagnostic hooks: %08x %08x", hk_d_rapi, hk_d_rjob);
 }
 
 /* More TLS connections: the app gives SceSsl a 320 KB pool, which holds about three
@@ -785,7 +814,7 @@ int module_start(SceSize args, void *argp) {
 
 	load_config();
 	parse_server();
-	log_printf("YTRevive 2.0.2 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
+	log_printf("YTRevive 2.0.3 loaded%s%s", g_server[0] ? ", server=" : "", g_server);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
@@ -819,6 +848,8 @@ int module_stop(SceSize args, void *argp) {
 	if (hk_d_state >= 0) taiHookRelease(hk_d_state, ref_d_state);
 	if (hk_d_done >= 0) taiHookRelease(hk_d_done, ref_d_done);
 	if (hk_d_open >= 0) taiHookRelease(hk_d_open, ref_d_open);
+	if (hk_d_rapi >= 0) taiHookRelease(hk_d_rapi, ref_d_rapi);
+	if (hk_d_rjob >= 0) taiHookRelease(hk_d_rjob, ref_d_rjob);
 	(void)args; (void)argp;
 	release_http_hooks();
 	release_cache_hooks();
