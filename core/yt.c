@@ -290,6 +290,11 @@ static cJSON *it_call_ex(int client, const char *endpoint, const char *body_inne
 		} else {
 			buf m; buf_init(&m);
 			buf_puts(&m, "innertube "); buf_puts(&m, endpoint); buf_puts(&m, " HTTP "); buf_putll(&m, status);
+			/* YouTube's own reason ("error":{"message":...}), to see what it disliked */
+			cJSON *e = out ? cJSON_ParseWithLength(out, len) : 0;
+			const char *msg = jstr(J(e, "error"), "message");
+			if (msg) { buf_puts(&m, ": "); buf_put(&m, msg, (int)strlen(msg) < 160 ? (int)strlen(msg) : 160); }
+			cJSON_Delete(e);
 			ytc_log(m.p); buf_free(&m);
 		}
 	}

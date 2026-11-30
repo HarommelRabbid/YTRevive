@@ -1122,8 +1122,10 @@ static void post_comment(ytc_response *resp, const char *vid, const char *body) 
 	char *params = 0;
 	int client = CLIENT_WEB;
 	/* the sign-in is the TV client's: WEB may refuse its token (HTTP 400), so TV too */
-	for (int c = 0; c < 2 && !params; c++) {
-		client = c ? CLIENT_TV : CLIENT_WEB;
+	static const int tries[4] = {CLIENT_WEB, CLIENT_TV, CLIENT_ANDROID_VR, CLIENT_VISIONOS};
+	static const char *const names[4] = {"WEB", "TV", "android_vr", "visionOS"};
+	for (int c = 0; c < 4 && !params; c++) {
+		client = tries[c];
 		buf b; buf_init(&b);
 		if (ctok && !c) { buf_puts(&b, "\"continuation\":"); json_escape(&b, ctok); }
 		else { buf_puts(&b, "\"videoId\":"); json_escape(&b, vid); }
@@ -1133,7 +1135,7 @@ static void post_comment(ytc_response *resp, const char *vid, const char *body) 
 		const char *cp = jstr(jfind(r, "createCommentEndpoint"), "createCommentParams");
 		if (cp) params = ytc_strdup(cp);
 		buf m; buf_init(&m);
-		buf_puts(&m, "[core] comment form via "); buf_puts(&m, c ? "TV" : "WEB"); buf_puts(&m, ": HTTP "); buf_putll(&m, st);
+		buf_puts(&m, "[core] comment form via "); buf_puts(&m, names[c]); buf_puts(&m, ": HTTP "); buf_putll(&m, st);
 		buf_puts(&m, params ? ", found" : ", none"); ytc_log(m.p); buf_free(&m);
 		cJSON_Delete(r);
 	}
@@ -1330,16 +1332,28 @@ static void create_playlist(ytc_response *resp, const char *body) {
 	int priv = body && strstr(body, "yt:private");
 	buf b; buf_init(&b);
 	buf_puts(&b, "\"title\":"); json_escape(&b, title);
-	if (desc[0]) { buf_puts(&b, ",\"description\":"); json_escape(&b, desc); }
 	buf_puts(&b, ",\"privacyStatus\":\""); buf_puts(&b, priv ? "PRIVATE" : "PUBLIC"); buf_putc(&b, '"');
 	int st = 0;
 	cJSON *r = it_call(CLIENT_TV, "playlist/create", b.p, g_tok, &st);
-	if (st != 200) { cJSON_Delete(r); r = it_call(CLIENT_WEB, "playlist/create", b.p, g_tok, &st); }
+	if (st == 400) { /* some versions want a video list, even an empty one */
+		cJSON_Delete(r);
+		buf_puts(&b, ",\"videoIds\":[]");
+		r = it_call(CLIENT_TV, "playlist/create", b.p, g_tok, &st);
+	}
 	buf_free(&b);
 	const char *id = jstr(r, "playlistId");
+	if (id && desc[0]) { /* the description is set afterwards: playlist/create has no field for it */
+		buf d; buf_init(&d);
+		buf_puts(&d, "\"playlistId\":"); json_escape(&d, id);
+		buf_puts(&d, ",\"actions\":[{\"action\":\"ACTION_SET_PLAYLIST_DESCRIPTION\",\"playlistDescription\":"); json_escape(&d, desc); buf_puts(&d, "}]");
+		cJSON *x = it_call(CLIENT_TV, "browse/edit_playlist", d.p, g_tok, 0);
+		cJSON_Delete(x);
+		buf_free(&d);
+	}
 	{ buf m; buf_init(&m); buf_puts(&m, "[core] playlist/create: HTTP "); buf_putll(&m, st); buf_puts(&m, id ? " ok" : " no id"); ytc_log(m.p); buf_free(&m); }
 	if (st == 401) { cJSON_Delete(r); need_auth(resp); return; }
-	if (!id) { cJSON_Delete(r); resp_error(resp, 403, "ServiceForbiddenException", "YouTube refused to create the playlist"); return; }
+	/* not 403: the app takes a 403 for "signed out" and asks to sign in again */
+	if (!id) { cJSON_Delete(r); resp_error(resp, 400, "InvalidRequestUriException", "YouTube refused to create the playlist"); return; }
 	gd_playlist p;
 	memset(&p, 0, sizeof(p));
 	p.id = ytc_strdup(id);
