@@ -40,3 +40,6 @@ ssl_extra_kb=128
 heap_mb=10
 # (1.7.1+) The plugin takes memory as it needs it and gives it back right away, because the
 # app's video decoder needs nearly all free memory while a video plays. heap_mb is the maximum.
+
+# Sign in: plugin = in the plugin (device code shown in the browser), server = through the bridge server
+signin=plugin

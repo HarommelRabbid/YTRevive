@@ -17,5 +17,6 @@ void gd_feed_begin(buf *b, const char *title, const char *feed_id, const char *k
 void gd_feed_end(buf *b);
 void gd_profile_entry(buf *b, const gd_channel *c);
 void gd_playlist_entry(buf *b, const gd_playlist *p);
+void gd_subscription_entry(buf *b, const gd_channel *c);
 void gd_error(buf *b, const char *code, const char *reason);
 #endif

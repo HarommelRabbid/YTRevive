@@ -48,6 +48,7 @@ int ytc_file_write(const char *name, const void *data, int n) {
 	fclose(f);
 	return ok ? 0 : -1;
 }
+void ytc_sleep_ms(int ms) { usleep((useconds_t)ms * 1000); }
 int ytc_file_append(const char *name, const void *data, int n) {
 	char path[512];
 	scratch_path(path, sizeof(path), name);

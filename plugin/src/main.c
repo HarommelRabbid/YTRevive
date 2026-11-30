@@ -62,7 +62,8 @@ static char g_host[128] = "192.168.1.2";
 static unsigned short g_port = 8787;
 static int g_rewrite_cb = 1;
 static int g_log = 0;
-static int g_ssl_extra_kb = 128; /* SceSsl pool on top of the app's (config ssl_extra_kb) */
+static int g_ssl_extra_kb = 128;
+static int g_signin_plugin = 1; /* sign in without the server (config signin=plugin|server) */ /* SceSsl pool on top of the app's (config ssl_extra_kb) */
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
 static int g_heap_mb = 10;
@@ -145,6 +146,7 @@ static void load_config(void) {
 				int vl = s_len(val); while (vl > 0 && (val[vl - 1] == ' ' || val[vl - 1] == '\t')) val[--vl] = 0;
 
 				if (s_ieq_n(key, "server", 7)) s_copy(g_server, val, sizeof(g_server));
+				else if (s_ieq_n(key, "signin", 7)) g_signin_plugin = !s_ieq_n(val, "server", 7);
 				else if (s_ieq_n(key, "rewrite_callback", 17)) g_rewrite_cb = (val[0] == '1');
 				else if (s_ieq_n(key, "log", 4)) g_log = (val[0] == '1');
 				else if (s_ieq_n(key, "redirect_cache", 15)) g_redirect_cache = (val[0] == '1');
@@ -289,8 +291,76 @@ typedef struct BrowserCBParam {
 static char g_browser_url[2048];
 static char g_callback_url[256];
 
+/* Sign-in without the server: get a device code from Google (core/auth.c) and show
+ * it on a page built into a data: URL. Its Continue link goes to the app's own
+ * callback with code=<sid>; the app then trades that code at /o/oauth2/token, which
+ * the core answers once the user has approved on youtube.com/activate. */
+static char g_signin_page[6144];
+static int signin_page(BrowserCBParam *param, BrowserCBParam *np) {
+	if (!core_ready()) return 0;
+	ytc_response r;
+	sceClibMemset(&r, 0, sizeof(r));
+	vp_handle("GET", "http://" YTC_MEDIA_HOST "/signin/start", 0, 0, 0, 0, &r);
+	char sid[24] = "", code[24] = "", vurl[96] = "";
+	if (r.status == 200 && r.body) {
+		const char *p = r.body;
+		char *outs[3] = {sid, code, vurl};
+		int caps[3] = {sizeof(sid), sizeof(code), sizeof(vurl)};
+		for (int k = 0; k < 3; k++) {
+			int n = 0;
+			while (*p && *p != '\n' && n < caps[k] - 1) outs[k][n++] = *p++;
+			outs[k][n] = 0;
+			while (*p && *p != '\n') p++;
+			if (*p) p++;
+		}
+	}
+	ytc_response_free(&r);
+	const char *cb = param->callback_url ? param->callback_url : "https://vitayt.dl.playstation.net/vitayt/authorized.html";
+	char html[2048];
+	if (sid[0] && code[0])
+		sceClibSnprintf(html, sizeof(html),
+		    "<html><head><meta name='viewport' content='width=960'><title>YouTube sign in</title></head>"
+		    "<body style='background:#181818;color:#eee;font-family:sans-serif;padding:24px 40px'>"
+		    "<h1 style='font-size:32px'>Sign in to YouTube</h1>"
+		    "<p style='font-size:24px'>On your phone or computer, go to <b style='color:#3ea6ff'>youtube.com/activate</b> "
+		    "(or %s) and enter this code:</p>"
+		    "<div style='font-size:64px;font-weight:bold;letter-spacing:6px;background:#c00;color:#fff;display:inline-block;padding:12px 28px'>%s</div>"
+		    "<p style='font-size:24px'>When you have allowed access, tap Continue.</p>"
+		    "<p><a href='%s?code=%s' style='font-size:40px;color:#fff;background:#3ea6ff;padding:12px 40px;text-decoration:none'>Continue</a></p>"
+		    "<p style='font-size:18px;color:#999'>The code works for 30 minutes. Close the browser to cancel.</p></body></html>",
+		    vurl, code, cb, sid);
+	else
+		sceClibSnprintf(html, sizeof(html),
+		    "<html><body style='background:#181818;color:#eee;font-family:sans-serif;padding:24px 40px'>"
+		    "<h1>Sign in is unavailable</h1><p style='font-size:24px'>Google did not give a sign-in code. "
+		    "Check the connection, close the browser and choose Sign In again.</p></body></html>");
+	/* data:text/html, with everything but letters and digits percent-escaped */
+	static const char hex[] = "0123456789ABCDEF";
+	int pos = 0;
+	if (!append_raw(g_signin_page, &pos, sizeof(g_signin_page), "data:text/html;charset=utf-8,")) return 0;
+	for (const unsigned char *q = (const unsigned char *)html; *q; q++) {
+		if (pos + 4 >= (int)sizeof(g_signin_page)) return 0;
+		if ((*q >= 'a' && *q <= 'z') || (*q >= 'A' && *q <= 'Z') || (*q >= '0' && *q <= '9')) g_signin_page[pos++] = (char)*q;
+		else { g_signin_page[pos++] = '%'; g_signin_page[pos++] = hex[*q >> 4]; g_signin_page[pos++] = hex[*q & 15]; }
+	}
+	g_signin_page[pos] = 0;
+	*np = *param;
+	np->url = g_signin_page;
+	np->url_len = pos;
+	log_printf("[browser] sign-in page (code %s, %d bytes), callback %s", code[0] ? code : "none", pos, cb);
+	return 1;
+}
+
 static int hook_launch_browser(BrowserCBParam *param) {
 	static const char auth_prefix[] = "https://accounts.google.com/o/oauth2/auth";
+	if (param && param->url && s_starts(param->url, auth_prefix) && g_core && g_signin_plugin) {
+		BrowserCBParam np;
+		if (signin_page(param, &np)) {
+			int r = TAI_CONTINUE(int, ref_browser, &np);
+			log_printf("[browser] launch -> %08x", r);
+			return r;
+		}
+	}
 	if (param && param->url && s_starts(param->url, auth_prefix)) {
 		BrowserCBParam np = *param;
 		int pos = 0, ok = 1;
@@ -684,7 +754,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.7.9 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.8.0 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

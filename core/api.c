@@ -189,7 +189,8 @@ static void video(ytc_response *resp, const char *id, int itag, int head, const 
 }
 
 /* ------------------------------------------------------------------ pagers */
-enum { PG_SEARCH, PG_RELATED, PG_UPLOADS, PG_PLAYLIST, PG_STATIC };
+enum { PG_SEARCH, PG_RELATED, PG_UPLOADS, PG_PLAYLIST, PG_STATIC, PG_AUTH };
+static const char *g_tok; /* OAuth access token of the current request (signed-in feeds), or NULL */
 typedef struct {
 	char key[300];
 	int kind, started, done;
@@ -256,6 +257,19 @@ static void pager_ensure(pager *p, int n) {
 			case PG_RELATED: r = it_next_mask(p->arg1, "contents.twoColumnWatchNextResults.secondaryResults"); break;
 			case PG_UPLOADS: r = it_browse(p->arg1, "EgZ2aWRlb3PyBgQKAjoA", 0); break;
 			case PG_PLAYLIST: { char id[200] = "VL"; strncat(id, p->arg1, sizeof(id) - 3); r = it_browse(id, 0, 0); break; }
+			case PG_AUTH: { /* signed-in browse: the TV client first, WEB if it gives no videos */
+				buf b; buf_init(&b);
+				buf_puts(&b, "\"browseId\":\""); buf_puts(&b, p->arg1); buf_putc(&b, '"');
+				for (int c = 0; c < 2 && !r; c++) {
+					int st = 0;
+					cJSON *x = it_call(c ? CLIENT_WEB : CLIENT_TV, "browse", b.p, g_tok, &st);
+					vlist t; vlist_init(&t); extract_videos(x, &t);
+					int n = t.n; vlist_free(&t);
+					if (n || c) { r = x; strcpy(p->arg2, c ? "web" : "tv"); } else cJSON_Delete(x);
+				}
+				buf_free(&b);
+				break;
+			}
 			default: p->done = 1; return;
 			}
 			if (!r) { p->done = 1; return; }
@@ -269,7 +283,12 @@ static void pager_ensure(pager *p, int n) {
 			} else add_items(p, r, 0, 0);
 		} else if (p->token) {
 			const char *ep = p->kind == PG_SEARCH ? "search" : p->kind == PG_RELATED ? "next" : "browse";
-			r = it_continue(ep, p->token);
+			if (p->kind == PG_AUTH) {
+				buf b; buf_init(&b);
+				buf_puts(&b, "\"continuation\":\""); buf_puts(&b, p->token); buf_putc(&b, '"');
+				r = it_call(strcmp(p->arg2, "web") ? CLIENT_TV : CLIENT_WEB, "browse", b.p, g_tok, 0);
+				buf_free(&b);
+			} else r = it_continue(ep, p->token);
 			if (!r) { p->done = 1; return; }
 			add_items(p, r, p->kind == PG_UPLOADS ? p->arg2 : 0, p->kind == PG_UPLOADS ? p->arg1 : 0);
 		} else p->done = 1;
@@ -711,6 +730,234 @@ void ytc_purge_caches(void) {
 	meta_clear();
 }
 
+
+/* ------------------------------------------------------------------ signed-in (phase 3) */
+static void need_auth(ytc_response *resp) { resp_error(resp, 401, "AuthenticationException", "User authentication required."); }
+
+/* short key for the token so different accounts / refreshed tokens don't share pagers */
+static void tok_key(char out[12]) {
+	unsigned h = 2166136261u;
+	for (const char *p = g_tok ? g_tok : ""; *p; p++) h = (h ^ (unsigned char)*p) * 16777619u;
+	for (int i = 0; i < 8; i++) out[i] = "0123456789abcdef"[(h >> (i * 4)) & 15];
+	out[8] = 0;
+}
+
+static void auth_feed(ytc_response *resp, const req_url *u, const char *browse_id, const char *title, const char *feed_id) {
+	if (!g_tok) { need_auth(resp); return; }
+	char k[12], key[96] = "auth:";
+	tok_key(k);
+	strcat(key, browse_id); strcat(key, ":"); strcat(key, k);
+	render_page(resp, u, pager_get(key, PG_AUTH, browse_id, 0), title, feed_id, 0);
+}
+
+static void account_profile(ytc_response *resp) {
+	if (!g_tok) { need_auth(resp); return; }
+	gd_channel c;
+	memset(&c, 0, sizeof(c));
+	char *name = 0, *photo = 0;
+	for (int cl = 0; cl < 2 && !name; cl++) {
+		int st = 0;
+		cJSON *r = it_call(cl ? CLIENT_WEB : CLIENT_TV, "account/accounts_list", "", g_tok, &st);
+		if (st == 401) { cJSON_Delete(r); need_auth(resp); return; }
+		const cJSON *ai = jfind(r, "accountItem");
+		if (ai) {
+			char *n = jtext(J(ai, "accountName"));
+			if (n && *n) name = n; else ytc_free(n);
+			const cJSON *th = J(J(ai, "accountPhoto"), "thumbnails");
+			const char *pu = jstr(cJSON_GetArrayItem(th, cJSON_GetArraySize(th) - 1), "url");
+			if (pu) photo = ytc_strdup(pu);
+			first_channel_id(ai, c.channel_id);
+		}
+		if (!c.channel_id[0]) first_channel_id(r, c.channel_id);
+		cJSON_Delete(r);
+	}
+	if (c.channel_id[0]) {
+		gd_channel ci;
+		channel_info(c.channel_id, &ci);
+		c.description = ci.description; ci.description = 0;
+		c.subscribers = ci.subscribers; c.videos = ci.videos;
+		if (!name && ci.name) { name = ci.name; ci.name = 0; }
+		if (!photo && ci.avatar) { photo = ci.avatar; ci.avatar = 0; }
+		channel_free(&ci);
+	}
+	c.name = name;
+	if (photo) { buf a; buf_init(&a); avatar_url(photo, &a); c.avatar = buf_take(&a); ytc_free(photo); }
+	if (name) remember_name(name, c.channel_id);
+	buf b; buf_init(&b);
+	gd_profile_entry(&b, &c);
+	resp_xml(resp, 200, &b);
+	channel_free(&c);
+}
+
+typedef struct { gd_channel *c; int n, cap; } chlist;
+static void collect_channel(const cJSON *o, void *ctx) {
+	chlist *l = (chlist *)ctx;
+	const char *cid = jstr(o, "channelId");
+	if (!cid || strncmp(cid, "UC", 2) || strlen(cid) != 24) return;
+	for (int i = 0; i < l->n; i++) if (!strcmp(l->c[i].channel_id, cid)) return;
+	if (l->n == l->cap) {
+		int nc = l->cap ? l->cap * 2 : 32;
+		gd_channel *nn = (gd_channel *)ytc_realloc(l->c, nc * sizeof(gd_channel));
+		if (!nn) return;
+		l->c = nn; l->cap = nc;
+	}
+	gd_channel *c = &l->c[l->n++];
+	memset(c, 0, sizeof(*c));
+	strcpy(c->channel_id, cid);
+	c->name = jtext(J(o, "title"));
+	const cJSON *th = J(J(o, "thumbnail"), "thumbnails");
+	buf a; buf_init(&a);
+	avatar_url(jstr(cJSON_GetArrayItem(th, cJSON_GetArraySize(th) - 1), "url"), &a);
+	c->avatar = buf_take(&a);
+	if (c->name && *c->name) remember_name(c->name, cid);
+}
+
+static void subscriptions_list(ytc_response *resp, const req_url *u) {
+	if (!g_tok) { need_auth(resp); return; }
+	chlist l = {0, 0, 0};
+	int st = 0;
+	cJSON *r = it_call(CLIENT_WEB, "browse", "\"browseId\":\"FEchannels\"", g_tok, &st);
+	for (int guard = 0; r && guard < 10; guard++) {
+		int before = l.n;
+		jfind_all(r, "channelRenderer", collect_channel, &l);
+		jfind_all(r, "gridChannelRenderer", collect_channel, &l);
+		char *t = continuation_token(r);
+		cJSON_Delete(r);
+		r = 0;
+		if (!t || l.n == before) { ytc_free(t); break; }
+		buf b; buf_init(&b);
+		buf_puts(&b, "\"continuation\":\""); buf_puts(&b, t); buf_putc(&b, '"');
+		ytc_free(t);
+		r = it_call(CLIENT_WEB, "browse", b.p, g_tok, 0);
+		buf_free(&b);
+	}
+	cJSON_Delete(r);
+	if (st == 401) { need_auth(resp); for (int i = 0; i < l.n; i++) channel_free(&l.c[i]); ytc_free(l.c); return; }
+	int start, per;
+	paging(u->query, &start, &per);
+	buf q; buf_init(&q);
+	query_wo_paging(u->query, &q);
+	buf b; buf_init(&b);
+	gd_feed_begin(&b, "Subscriptions", "tag:youtube.com,2008:user:default:subscriptions", "subscription", u->path, q.p, start, per, l.n,
+	              l.n > start - 1 + per);
+	for (int i = start - 1; i < l.n && i < start - 1 + per; i++) gd_subscription_entry(&b, &l.c[i]);
+	gd_feed_end(&b);
+	resp_xml(resp, 200, &b);
+	buf_free(&q);
+	for (int i = 0; i < l.n; i++) channel_free(&l.c[i]);
+	ytc_free(l.c);
+}
+
+/* tiny helpers for the app's Atom POST bodies */
+static int xml_value(const char *body, const char *tag, char *out, int max) { /* <tag ...>value< */
+	const char *p = body ? strstr(body, tag) : 0;
+	out[0] = 0;
+	if (!p) return 0;
+	p = strchr(p, '>');
+	if (!p) return 0;
+	p++;
+	int n = 0;
+	while (p[n] && p[n] != '<' && n < max - 1) { out[n] = p[n]; n++; }
+	out[n] = 0;
+	return n > 0;
+}
+
+static void simple_ok(ytc_response *resp, int status, const char *xml) {
+	buf b; buf_init(&b);
+	buf_puts(&b, "<?xml version='1.0' encoding='UTF-8'?>");
+	buf_puts(&b, xml);
+	resp_xml(resp, status, &b);
+}
+
+static void rate_video(ytc_response *resp, const char *vid, const char *body) {
+	if (!g_tok) { need_auth(resp); return; }
+	const char *v = body ? strstr(body, "value=") : 0;
+	const char *ep = "like/like", *val = "like";
+	if (v && (strstr(v, "dislike") == v + 7)) { ep = "like/dislike"; val = "dislike"; }
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"target\":{\"videoId\":\""); buf_puts(&b, vid); buf_puts(&b, "\"}");
+	int st = 0;
+	cJSON *r = it_call(CLIENT_TV, ep, b.p, g_tok, &st);
+	if (st != 200) { cJSON_Delete(r); r = it_call(CLIENT_WEB, ep, b.p, g_tok, &st); }
+	cJSON_Delete(r);
+	buf_free(&b);
+	if (st == 401) { need_auth(resp); return; }
+	buf x; buf_init(&x);
+	buf_puts(&x, "<entry "); buf_puts(&x, GD_NS); buf_puts(&x, "><id>tag:youtube.com,2008:video:"); buf_puts(&x, vid);
+	buf_puts(&x, ":rating</id><yt:rating value='"); buf_puts(&x, val); buf_puts(&x, "'/></entry>");
+	simple_ok(resp, 201, x.p);
+	buf_free(&x);
+}
+
+static void subscribe(ytc_response *resp, const char *body, const char *unsub_id) {
+	if (!g_tok) { need_auth(resp); return; }
+	char who[64], cid[25];
+	if (unsub_id) strncpy(who, unsub_id, sizeof(who) - 1), who[sizeof(who) - 1] = 0;
+	else if (!xml_value(body, "<yt:channelId", who, sizeof(who)) && !xml_value(body, "<yt:username", who, sizeof(who))) {
+		resp_error(resp, 400, "InvalidEntryException", "unknown channel"); return;
+	}
+	if (!resolve_channel(who, cid)) { resp_error(resp, 400, "InvalidEntryException", "unknown channel"); return; }
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"channelIds\":[\""); buf_puts(&b, cid); buf_puts(&b, "\"]");
+	int st = 0;
+	cJSON *r = it_call(CLIENT_TV, unsub_id ? "subscription/unsubscribe" : "subscription/subscribe", b.p, g_tok, &st);
+	cJSON_Delete(r);
+	buf_free(&b);
+	if (st == 401) { need_auth(resp); return; }
+	if (unsub_id) { simple_ok(resp, 200, "<ok/>"); return; }
+	gd_channel c;
+	channel_info(cid, &c);
+	buf x; buf_init(&x);
+	buf_puts(&x, "<?xml version='1.0' encoding='UTF-8'?>");
+	gd_subscription_entry(&x, &c);
+	/* the root entry needs the namespaces */
+	char *p = strstr(x.p, "<entry>");
+	if (p) {
+		buf y; buf_init(&y);
+		buf_put(&y, x.p, (int)(p - x.p)); buf_puts(&y, "<entry "); buf_puts(&y, GD_NS); buf_putc(&y, '>'); buf_puts(&y, p + 7);
+		buf_free(&x); x = y;
+	}
+	resp_xml(resp, 201, &x);
+	channel_free(&c);
+}
+
+/* playlist edits for favorites (Liked videos) and Watch later */
+static void edit_list(ytc_response *resp, const char *list, const char *body, const char *remove_id) {
+	if (!g_tok) { need_auth(resp); return; }
+	char vid[16];
+	if (remove_id) { strncpy(vid, remove_id, 15); vid[15] = 0; }
+	else if (!xml_value(body, "<id", vid, sizeof(vid))) { resp_error(resp, 400, "InvalidEntryException", "missing video id"); return; }
+	if (strlen(vid) > 11) memmove(vid, vid + strlen(vid) - 11, 12); /* "...video:ID" */
+	buf b; buf_init(&b);
+	int st = 0;
+	cJSON *r;
+	if (!strcmp(list, "LL")) {
+		buf_puts(&b, "\"target\":{\"videoId\":\""); buf_puts(&b, vid); buf_puts(&b, "\"}");
+		r = it_call(CLIENT_TV, remove_id ? "like/removelike" : "like/like", b.p, g_tok, &st);
+	} else {
+		buf_puts(&b, "\"playlistId\":\""); buf_puts(&b, list); buf_puts(&b, "\",\"actions\":[{");
+		if (remove_id) { buf_puts(&b, "\"action\":\"ACTION_REMOVE_VIDEO_BY_VIDEO_ID\",\"removedVideoId\":\""); }
+		else buf_puts(&b, "\"action\":\"ACTION_ADD_VIDEO\",\"addedVideoId\":\"");
+		buf_puts(&b, vid); buf_puts(&b, "\"}]");
+		r = it_call(CLIENT_TV, "browse/edit_playlist", b.p, g_tok, &st);
+	}
+	cJSON_Delete(r);
+	buf_free(&b);
+	if (st == 401) { need_auth(resp); return; }
+	/* the list changed: drop its pager */
+	for (int i = 0; i < PAGERS; i++)
+		if (g_pagers[i] && g_pagers[i]->kind == PG_AUTH && !strncmp(g_pagers[i]->arg1 + 2, list, strlen(list)))
+			{ vlist_free(&g_pagers[i]->items); ytc_free(g_pagers[i]->token); ytc_free(g_pagers[i]); g_pagers[i] = 0; }
+	if (remove_id) { simple_ok(resp, 200, "<ok/>"); return; }
+	ytc_video v;
+	meta_get(vid, &v);
+	buf x; buf_init(&x);
+	buf_puts(&x, "<?xml version='1.0' encoding='UTF-8'?>");
+	gd_video_entry(&x, &v, 1, vid, 0);
+	resp_xml(resp, 201, &x);
+	video_free(&v);
+}
+
 char g_app_region[3];
 /* ------------------------------------------------------------------ dispatcher */
 static int seg(const char *path, int idx, char *out, int max) { /* idx-th path segment */
@@ -767,6 +1014,9 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 		return 1;
 	}
 	if (get && !strcmp(u.path, "/schemas/2007/categories.cat")) { if (!dry) categories(resp); return 1; }
+	/* sign-in (auth.c) */
+	if (get && !strcmp(u.path, "/signin/start")) { if (!dry) auth_start(resp); return 1; }
+	if (!get && !strcmp(u.path, "/o/oauth2/token")) { if (!dry) auth_token(resp, body); return 1; }
 	if (ytc_cfg.play && (get || !strcmp(method, "HEAD")) && !strcmp(s[0], "vp") && strlen(s[1]) == 11 && s[2][0]) {
 		if (!dry) video(resp, s[1], (int)ytc_atoll(s[2]), !get, range);
 		return 1;
@@ -811,13 +1061,47 @@ static int dispatch(const char *method, const char *url, const char *range, cons
 			}
 			if (!strcmp(s[4], "comments")) { if (!dry) comments_feed(resp, &u, s[3]); return 1; }
 		}
-		return 0; /* ratings, complaints, posting comments -> forwarded */
+		if (strlen(s[3]) == 11 && !strcmp(s[4], "ratings") && !strcmp(method, "POST")) { if (!dry) rate_video(resp, s[3], body); return 1; }
+		return 0; /* complaints, posting comments -> forwarded */
 	}
 	if (!strcmp(s[2], "playlists") && s[3][0] && !s[4][0] && get) {
 		if (dry) return 1;
 		char key[256] = "playlist:"; strncat(key, s[3], 200);
 		render_page(resp, &u, pager_get(key, PG_PLAYLIST, s[3], 0), "Playlist", "tag:youtube.com,2008:playlist", 0);
 		return 1;
+	}
+	if (!strcmp(s[2], "users") && !strcmp(s[3], "default")) {
+		const char *f = s[4];
+		if (get && !f[0]) { if (!dry) account_profile(resp); return 1; }
+		if (get && !strcmp(f, "recommendations") && !s[5][0]) {
+			if (!dry) auth_feed(resp, &u, "FEwhat_to_watch", "Recommended for you", "tag:youtube.com,2008:user:default:recommendations");
+			return 1;
+		}
+		if (get && !strcmp(f, "newsubscriptionvideos") && !s[5][0]) {
+			if (!dry) auth_feed(resp, &u, "FEsubscriptions", "New subscription videos", "tag:youtube.com,2008:user:default:newsubscriptionvideos");
+			return 1;
+		}
+		if (get && (!strcmp(f, "favorites") || !strcmp(f, "watch_later")) && !s[5][0]) {
+			if (!dry) auth_feed(resp, &u, f[0] == 'f' ? "VLLL" : "VLWL", f[0] == 'f' ? "Favorites" : "Watch Later",
+			                   f[0] == 'f' ? "tag:youtube.com,2008:user:default:favorites" : "tag:youtube.com,2008:user:default:watch_later");
+			return 1;
+		}
+		if ((!strcmp(f, "favorites") || !strcmp(f, "watch_later"))) {
+			const char *list = f[0] == 'f' ? "LL" : "WL";
+			if (!strcmp(method, "POST") && !s[5][0]) { if (!dry) edit_list(resp, list, body, 0); return 1; }
+			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) edit_list(resp, list, body, s[5]); return 1; }
+		}
+		if (!strcmp(f, "subscriptions")) {
+			if (get && !s[5][0]) { if (!dry) subscriptions_list(resp, &u); return 1; }
+			if (!strcmp(method, "POST") && !s[5][0]) { if (!dry) subscribe(resp, body, 0); return 1; }
+			if (!strcmp(method, "DELETE") && s[5][0]) { if (!dry) subscribe(resp, body, s[5]); return 1; }
+		}
+		if (get && (!strcmp(f, "playlists") || !strcmp(f, "uploads") || !strcmp(f, "events")) && !s[5][0]) {
+			if (dry) return 1;
+			empty_feed(resp, &u, !strcmp(f, "playlists") ? "playlistLink" : "video");
+			return 1;
+		}
+		return 0;
 	}
 	if (!strcmp(s[2], "users") && s[3][0] && strcmp(s[3], "default") && get &&
 	    (!s[4][0] || !strcmp(s[4], "events") || !strcmp(s[4], "subscriptions") || !strcmp(s[4], "uploads") || !strcmp(s[4], "playlists")) &&
@@ -851,7 +1135,10 @@ int ytc_wants(const char *method, const char *url) { return dispatch(method, url
 
 void ytc_handle(const char *method, const char *url, const char *auth, const char *range, const char *body, int body_len,
                 ytc_response *resp) {
-	(void)auth; (void)body_len;
+	(void)body_len;
 	memset(resp, 0, sizeof(*resp));
+	g_tok = 0;
+	if (auth && (!strncmp(auth, "Bearer ", 7) || !strncmp(auth, "bearer ", 7)) && auth[7]) g_tok = auth + 7;
 	dispatch(method, url, range, body, resp, 0);
+	g_tok = 0;
 }

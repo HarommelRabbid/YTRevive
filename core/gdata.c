@@ -252,3 +252,25 @@ void gd_error(buf *b, const char *code, const char *reason) {
 	tag(b, "code", code); tag(b, "internalReason", reason);
 	buf_puts(b, "</error></errors>");
 }
+
+void gd_subscription_entry(buf *b, const gd_channel *c) {
+	const char *uid = uid_of(c->channel_id);
+	const char *name = c->name && *c->name ? c->name : uid;
+	buf_puts(b, "<entry><id>tag:youtube.com,2008:user:default:subscription:"); buf_xml(b, c->channel_id); buf_puts(b, "</id>");
+	buf_puts(b, "<published>"); gd_iso(b, ytc_now()); buf_puts(b, "</published><updated>"); gd_iso(b, ytc_now()); buf_puts(b, "</updated>");
+	buf_puts(b, "<category scheme='http://schemas.google.com/g/2005#kind' term='http://gdata.youtube.com/schemas/2007#subscription'/>");
+	buf_puts(b, "<category scheme='http://gdata.youtube.com/schemas/2007/subscriptiontypes.cat' term='channel'/>");
+	buf_puts(b, "<title>Activity of: "); buf_xml(b, name); buf_puts(b, "</title>");
+	buf_puts(b, "<content type='application/atom+xml;type=feed' src='" GDATA "/feeds/api/users/"); buf_xml(b, uid); buf_puts(b, "/uploads?v=2'/>");
+	buf_puts(b, "<link rel='related' type='application/atom+xml' href='" GDATA "/feeds/api/users/"); buf_xml(b, uid); buf_puts(b, "?v=2'/>");
+	buf_puts(b, "<link rel='alternate' type='text/html' href='http://www.youtube.com/channel/"); buf_xml(b, c->channel_id); buf_puts(b, "'/>");
+	buf_puts(b, "<link rel='self' type='application/atom+xml' href='" GDATA "/feeds/api/users/default/subscriptions/"); buf_xml(b, c->channel_id); buf_puts(b, "?v=2'/>");
+	buf_puts(b, "<link rel='edit' type='application/atom+xml' href='" GDATA "/feeds/api/users/default/subscriptions/"); buf_xml(b, c->channel_id); buf_puts(b, "?v=2'/>");
+	buf_puts(b, "<author>"); tag(b, "name", name); buf_puts(b, "<uri>" GDATA "/feeds/api/users/"); buf_xml(b, uid); buf_puts(b, "</uri>");
+	tag(b, "yt:userId", uid); buf_puts(b, "</author>");
+	tag(b, "yt:channelId", c->channel_id);
+	buf_puts(b, "<yt:countHint>"); buf_putll(b, c->videos); buf_puts(b, "</yt:countHint>");
+	buf_puts(b, "<media:thumbnail url='"); buf_xml(b, c->avatar); buf_puts(b, "'/>");
+	buf_puts(b, "<yt:username"); attr(b, "display", name); buf_putc(b, '>'); buf_xml(b, uid); buf_puts(b, "</yt:username>");
+	buf_puts(b, "<yt:unreadCount>0</yt:unreadCount></entry>");
+}
