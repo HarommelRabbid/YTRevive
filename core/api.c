@@ -996,18 +996,12 @@ static void simple_ok(ytc_response *resp, int status, const char *xml) {
 static struct { char vid[12]; char val; } g_rated[16];
 static int g_rated_next;
 
-static char current_rating(const char *vid) { /* 'L', 'D', 'N' (none) or 0 (unknown) */
-	buf b; buf_init(&b);
-	buf_puts(&b, "\"videoId\":\""); buf_puts(&b, vid); buf_putc(&b, '"');
-	cJSON *r = it_call(CLIENT_TV, "next", b.p, g_tok, 0);
-	buf_free(&b);
-	const cJSON *ls = jfind(r, "likeStatus");
-	char c = 0;
-	if (cJSON_IsString(ls)) c = !strcmp(ls->valuestring, "LIKE") ? 'L' : !strcmp(ls->valuestring, "DISLIKE") ? 'D' : 'N';
-	cJSON_Delete(r);
-	if (!c)
-		for (int i = 0; i < 16; i++) if (!strcmp(g_rated[i].vid, vid)) c = g_rated[i].val;
-	return c;
+/* What the app's buttons show: the app never learns a video's rating from YouTube (a
+ * video liked on a phone shows no lit button), so go by what was tapped here.
+ * YouTube's own state (TV "next" likeStatus) also lags a few seconds behind a change. */
+static char current_rating(const char *vid) { /* 'L', 'D' or 0 (none shown) */
+	for (int i = 0; i < 16; i++) if (!strcmp(g_rated[i].vid, vid)) return g_rated[i].val == 'N' ? 0 : g_rated[i].val;
+	return 0;
 }
 
 volatile int ytc_rate_cleared;
