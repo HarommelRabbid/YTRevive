@@ -21,7 +21,7 @@
  *   core=1        answer list requests in the plugin (0 = send everything to the server)
  *   play=1        play videos from the plugin (0 = from the server)
  *   region=US     region for feeds and search
- *   hd=1  ryd=1  workers=4  heap_mb=12  heap_mem=main (or cdram / phycont)
+ *   hd=1  ryd=1  workers=4  heap_mb=10  heap_mem=auto (or main / cdram / phycont)
  *   rewrite_callback=1
  *   log=0
  */
@@ -63,8 +63,8 @@ static int g_rewrite_cb = 1;
 static int g_log = 0;
 static int g_redirect_cache = 1;
 static int g_selftest = 0;
-static int g_heap_mb = 12;
-static int g_heap_mem = 0; /* heap_mem=main|cdram|phycont */
+static int g_heap_mb = 10;
+static int g_heap_mem = 3; /* heap_mem=auto|main|cdram|phycont */
 static void maybe_start_selftest(void);
 
 static void log_printf(const char *fmt, ...) {
@@ -153,7 +153,8 @@ static void load_config(void) {
 				else if (s_ieq_n(key, "play", 5)) ytc_cfg.play = (val[0] == '1');
 				else if (s_ieq_n(key, "enrich", 7)) ytc_cfg.enrich = (val[0] == '1');
 				else if (s_ieq_n(key, "workers", 8)) { int w = val[0] - '0'; if (w >= 1 && w <= 8) ytc_cfg.workers = w; }
-				else if (s_ieq_n(key, "heap_mem", 9)) g_heap_mem = s_ieq_n(val, "cdram", 5) ? 1 : s_ieq_n(val, "phycont", 7) ? 2 : 0;
+				else if (s_ieq_n(key, "heap_mem", 9))
+					g_heap_mem = s_ieq_n(val, "main", 4) ? 0 : s_ieq_n(val, "cdram", 5) ? 1 : s_ieq_n(val, "phycont", 7) ? 2 : 3;
 				else if (s_ieq_n(key, "heap_mb", 8)) {
 					int m = 0;
 					for (char *q = val; *q >= '0' && *q <= '9'; q++) m = m * 10 + (*q - '0');
@@ -606,7 +607,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.9 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.7.0 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

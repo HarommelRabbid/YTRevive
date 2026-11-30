@@ -31,27 +31,49 @@ void vp_log_free_memory(const char *when) {
 	ytr_log(m);
 }
 
-/* kind: 0 = main memory (counts against the app's own budget), 1 = cdram, 2 = phycont */
+static int free_kb(int kind) {
+	SceKernelFreeMemorySizeInfo fm;
+	sceClibMemset(&fm, 0, sizeof(fm));
+	fm.size = sizeof(fm);
+	if (sceKernelGetFreeMemorySize(&fm) < 0) return -1;
+	return (kind == 2 ? fm.size_phycont : kind == 1 ? fm.size_cdram : fm.size_user) >> 10;
+}
+
+/* Memory the app's video player still needs when playback starts (from logs with
+ * log=1): the decoder takes ~3.7 MB of main memory and ~7 MB of phycont
+ * (SceVideoCtlVideoCore*). Whatever the plugin takes must leave that free. */
+#define RESERVE_MB 8
+
+/* kind: 0 = main memory (the app's own budget), 1 = cdram, 2 = phycont, 3 = auto (phycont, else main) */
 int vp_init(int heap_mb, int kind) {
 	static const unsigned int TYPES[3] = {SCE_KERNEL_MEMBLOCK_TYPE_USER_RW, SCE_KERNEL_MEMBLOCK_TYPE_USER_CDRAM_RW,
 	                                      SCE_KERNEL_MEMBLOCK_TYPE_USER_MAIN_PHYCONT_RW};
 	static const char *const NAMES[3] = {"main", "cdram", "phycont"};
-	if (kind < 0 || kind > 2) kind = 0;
+	if (kind < 0 || kind > 3) kind = 3;
 	vp_log_free_memory("before the plugin heap");
-	for (int mb = heap_mb; mb >= 4 && g_heap_mb < 0; mb -= 2) {
-		g_heap_mb = sceKernelAllocMemBlock("ytr_heap", TYPES[kind], mb << 20, NULL);
-		if (g_heap_mb >= 0) g_heap_size = mb << 20;
-	}
-	if (g_heap_mb < 0 && kind) { /* fall back to main memory */
-		char m[96];
-		sceClibSnprintf(m, sizeof(m), "[mem] no %s heap (%08x), using main memory", NAMES[kind], g_heap_mb);
-		ytr_log(m);
-		return vp_init(heap_mb, 0);
+	int kinds[2], nk = 0;
+	if (kind == 3) { kinds[nk++] = 2; kinds[nk++] = 0; }
+	else { kinds[nk++] = kind; if (kind) kinds[nk++] = 0; }
+	for (int i = 0; i < nk && g_heap_mb < 0; i++) {
+		int k = kinds[i];
+		int avail = free_kb(k);
+		int mb = heap_mb;
+		if (avail >= 0 && (avail >> 10) - RESERVE_MB < mb) mb = (avail >> 10) - RESERVE_MB;
+		for (; mb >= 4 && g_heap_mb < 0; mb -= 1) {
+			g_heap_mb = sceKernelAllocMemBlock("ytr_heap", TYPES[k], mb << 20, NULL);
+			if (g_heap_mb >= 0) { g_heap_size = mb << 20; kind = k; }
+		}
+		if (g_heap_mb < 0) {
+			char m[120];
+			sceClibSnprintf(m, sizeof(m), "[mem] no room for a heap in %s memory (%d KB free, %d MB kept for the video player)", NAMES[k],
+			                avail, RESERVE_MB);
+			ytr_log(m);
+		}
 	}
 	if (g_heap_mb < 0) return g_heap_mb;
 	{
 		char m[80];
-		sceClibSnprintf(m, sizeof(m), "[mem] plugin heap: %d MB of %s memory", g_heap_size >> 20, NAMES[kind]);
+		sceClibSnprintf(m, sizeof(m), "[mem] plugin heap: %d MB of %s memory", g_heap_size >> 20, NAMES[kind < 3 ? kind : 0]);
 		ytr_log(m);
 	}
 	vp_log_free_memory("after the plugin heap");

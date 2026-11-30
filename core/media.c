@@ -20,7 +20,7 @@
 #endif
 
 #define MOOF_PROBE 4096
-#define WINDOW (768 * 1024)
+#define WINDOW (512 * 1024)
 #define MAX_FRAGS 6000
 
 typedef struct { unsigned size; int cts; unsigned dur; } msample; /* top bit of size = keyframe */
@@ -554,7 +554,7 @@ ytc_media *media_build_urls(const char *video_url, long long video_index_end, co
 }
 
 /* ------------------------------------------------------------------ cache + API */
-#define MEDIA_CACHE 2
+#define MEDIA_CACHE 1 /* one remuxed video at a time: the Vita heap is small */
 static ytc_media *g_media[MEDIA_CACHE];
 static void *g_build_mu;
 
