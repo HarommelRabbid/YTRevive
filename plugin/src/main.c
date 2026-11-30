@@ -449,8 +449,16 @@ static int hook_sceHttpCreateRequest2(int connId, const char *method, const char
 static int hook_sceHttpCreateRequestWithURL2(int connId, const char *method, const char *url, unsigned long long contentLength) {
 	log_printf("[http] createURL2 conn=%08x %s %s lr=%p", connId, method ? method : "?", url ? url : "?", __builtin_return_address(0));
 	int m = method_num(method);
-	if (m >= 0) {
-		int v = vreq_create(m, url);
+	if (m >= 0 && url) {
+		/* the app passes only a path here, on a connection made from a host name */
+		const char *full = url;
+		const char *origin = url[0] == '/' ? conn_map_get(connId) : 0;
+		if (origin) {
+			char *b = urlbuf_get();
+			int pos = 0;
+			full = append_raw(b, &pos, URLBUF_SIZE, origin) && append_raw(b, &pos, URLBUF_SIZE, url) ? b : 0;
+		}
+		int v = full ? vreq_create(m, full) : 0;
 		if (v) return v;
 	}
 	const char *u = rewrite_url(url);
@@ -544,7 +552,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.5.3 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.5.4 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations
