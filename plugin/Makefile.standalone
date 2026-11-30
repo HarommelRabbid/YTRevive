@@ -19,7 +19,7 @@ ytrevive.velf: ytrevive.elf exports.yml
 
 ytrevive.elf: $(SRCS) src/*.h ../core/*.h vita.ld
 	$(CC) $(CFLAGS) $(LDFLAGS) -o $@ $(SRCS) -L$(STUBS) -ltaihen_stub -lSceLibKernel_stub -lSceIofilemgr_stub \
-	      -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceProcessmgr_stub -lgcc
+	      -lSceKernelThreadMgr_stub -lSceSysmem_stub -lSceProcessmgr_stub -lSceKernelModulemgr_stub -lgcc
 
 clean:
 	rm -f ytrevive.elf ytrevive.velf ytrevive.suprx

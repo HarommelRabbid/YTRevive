@@ -35,6 +35,7 @@
 
 #include <psp2/kernel/processmgr.h>
 #include "../../core/ytc.h"
+#include <psp2/kernel/modulemgr.h>
 /* memcpy/memset and the rest of the tiny libc live in minilibc.c */
 
 #define CONFIG_PATH "ux0:data/ytrevive/config.txt"
@@ -497,10 +498,21 @@ static void install_diag_hooks(void) {
 		{0x0f01aa, {0x2d, 0xe9, 0xf0, 0x43, 0x8b, 0xb0, 0x4c, 0xf6}},
 		{0x2f9d68, {0x2d, 0xe9, 0xf0, 0x43, 0x83, 0xb0, 0x4c, 0xf6}},
 	};
-	const unsigned char *seg0 = (const unsigned char *)(info.imports_start - 0x36b17c);
+	SceKernelModuleInfo mi;
+	sceClibMemset(&mi, 0, sizeof(mi));
+	mi.size = sizeof(mi);
+	int gr = sceKernelGetModuleInfo(info.modid, &mi);
+	const unsigned char *seg0 = (const unsigned char *)mi.segments[0].vaddr;
+	log_printf("[pdl] module info %08x, segment 0 at %p (imports at %p)", gr, seg0, (void *)info.imports_start);
+	if (gr < 0 || !seg0) return;
 	for (int i = 0; i < 3; i++)
 		for (int k = 0; k < 8; k++)
-			if (seg0[F[i].off + k] != F[i].b[k]) { log_printf("[pdl] not the 2.30 patch build, no diagnostic hooks"); return; }
+			if (seg0[F[i].off + k] != F[i].b[k]) {
+				const unsigned char *p = seg0 + F[i].off;
+				log_printf("[pdl] bytes at +%x: %02x%02x%02x%02x%02x%02x%02x%02x, not the 2.30 patch build: no diagnostic hooks", F[i].off,
+				           p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]);
+				return;
+			}
 	hk_d_check = taiHookFunctionOffset(&ref_d_check, info.modid, 0, 0x2f96d8, 1, hook_d_check);
 	hk_d_info = taiHookFunctionOffset(&ref_d_info, info.modid, 0, 0x0f01aa, 1, hook_d_info);
 	hk_d_state = taiHookFunctionOffset(&ref_d_state, info.modid, 0, 0x2f9d68, 1, hook_d_state);
@@ -562,7 +574,7 @@ int module_start(SceSize args, void *argp) {
 	load_config();
 	if (g_selftest) g_log = 1;
 	parse_server();
-	log_printf("YTRevive 1.6.4 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
+	log_printf("YTRevive 1.6.5 loaded, server=%s host=%s port=%u cb=%d", g_server, g_host, g_port, g_rewrite_cb);
 
 	/* The core's heap and router thread are set up on the first request it
 	 * handles, not here: at this point the app hasn't made its own allocations

@@ -24,6 +24,7 @@ target_link_libraries(ytrevive
   SceKernelThreadMgr_stub
   SceSysmem_stub
   SceProcessmgr_stub
+  SceKernelModulemgr_stub
   gcc
 )
 set_target_properties(ytrevive PROPERTIES LINK_FLAGS "-nostdlib")
