@@ -989,11 +989,38 @@ static void simple_ok(ytc_response *resp, int status, const char *xml) {
 	resp_xml(resp, status, &b);
 }
 
+/* The app has no "remove rating" request: tapping Like (or Dislike) again just posts
+ * the same value again. So a rating equal to the current one removes it. The current
+ * rating comes from YouTube (likeStatus in the TV client's watch page), or from what
+ * this session last set when YouTube doesn't say. */
+static struct { char vid[12]; char val; } g_rated[16];
+static int g_rated_next;
+
+static char current_rating(const char *vid) { /* 'L', 'D', 'N' (none) or 0 (unknown) */
+	buf b; buf_init(&b);
+	buf_puts(&b, "\"videoId\":\""); buf_puts(&b, vid); buf_putc(&b, '"');
+	cJSON *r = it_call(CLIENT_TV, "next", b.p, g_tok, 0);
+	buf_free(&b);
+	const cJSON *ls = jfind(r, "likeStatus");
+	char c = 0;
+	if (cJSON_IsString(ls)) c = !strcmp(ls->valuestring, "LIKE") ? 'L' : !strcmp(ls->valuestring, "DISLIKE") ? 'D' : 'N';
+	cJSON_Delete(r);
+	if (!c)
+		for (int i = 0; i < 16; i++) if (!strcmp(g_rated[i].vid, vid)) c = g_rated[i].val;
+	return c;
+}
+
 static void rate_video(ytc_response *resp, const char *vid, const char *body) {
 	if (!g_tok) { need_auth(resp); return; }
 	const char *v = body ? strstr(body, "value=") : 0;
-	const char *ep = "like/like", *val = "like";
-	if (v && (strstr(v, "dislike") == v + 7)) { ep = "like/dislike"; val = "dislike"; }
+	char want = 'L';
+	if (v && strstr(v, "dislike") == v + 7) want = 'D';
+	else if (v && (strstr(v, "none") == v + 7 || strstr(v, "indifferent") == v + 7)) want = 'N';
+	char cur = want == 'N' ? 0 : current_rating(vid);
+	char set = (cur == want) ? 'N' : want; /* the same button again: remove the rating */
+	const char *ep = set == 'L' ? "like/like" : set == 'D' ? "like/dislike" : "like/removelike";
+	{ buf m; buf_init(&m); buf_puts(&m, "[core] rating "); buf_puts(&m, vid); buf_puts(&m, ": now ");
+	  buf_putc(&m, cur ? cur : '?'); buf_puts(&m, ", tapped "); buf_putc(&m, want); buf_puts(&m, " -> "); buf_puts(&m, ep); ytc_log(m.p); buf_free(&m); }
 	buf b; buf_init(&b);
 	buf_puts(&b, "\"target\":{\"videoId\":\""); buf_puts(&b, vid); buf_puts(&b, "\"}");
 	int st = 0;
@@ -1002,9 +1029,13 @@ static void rate_video(ytc_response *resp, const char *vid, const char *body) {
 	cJSON_Delete(r);
 	buf_free(&b);
 	if (st == 401) { need_auth(resp); return; }
+	int slot = -1;
+	for (int i = 0; i < 16; i++) if (!strcmp(g_rated[i].vid, vid)) slot = i;
+	if (slot < 0) { slot = g_rated_next++ % 16; strncpy(g_rated[slot].vid, vid, 11); g_rated[slot].vid[11] = 0; }
+	g_rated[slot].val = set;
 	buf x; buf_init(&x);
 	buf_puts(&x, "<entry "); buf_puts(&x, GD_NS); buf_puts(&x, "><id>tag:youtube.com,2008:video:"); buf_puts(&x, vid);
-	buf_puts(&x, ":rating</id><yt:rating value='"); buf_puts(&x, val); buf_puts(&x, "'/></entry>");
+	buf_puts(&x, ":rating</id><yt:rating value='"); buf_puts(&x, set == 'D' ? "dislike" : set == 'L' ? "like" : "none"); buf_puts(&x, "'/></entry>");
 	simple_ok(resp, 201, x.p);
 	buf_free(&x);
 }
